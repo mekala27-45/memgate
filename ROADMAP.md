@@ -1,0 +1,11 @@
+# Roadmap
+
+Done in the first slice: incognito, forget with lineage cascade and tombstones, scoped withhold with expiry, gated reads, JSON persistence, audit log, three store evaluation.
+
+Next, in order:
+
+1. Embedding index with a purge path covered by the same leak probes.
+2. Delete verification report: after a forget, re-probe every channel and emit a signed summary of counts.
+3. Per subject keys so one subject can be crypto shredded without touching others.
+4. Import path that runs tombstone checks on bulk restore.
+5. Paraphrase probes in the evaluation, reported as a known gap metric instead of hidden.
