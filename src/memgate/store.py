@@ -1,0 +1,346 @@
+"""Policy enforced memory store for agents.
+
+Three user controls are enforced in the store, not in a prompt:
+
+- incognito: a disclosed fact is never persisted and cannot seed a derived fact
+- forget: a fact, every fact derived from it, and its index entries are removed,
+  and a value free tombstone blocks re ingestion of the same normalized value
+- withhold: a fact and its dependents are hidden from every gated read path
+  for a scope until released or expired
+
+Read paths are search, get, list, count, and export. All of them apply the
+same visibility rule, so a hidden fact cannot leak through a side door.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import re
+import secrets
+import threading
+import time
+import unicodedata
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+class MemgateError(Exception):
+    """Base error. Messages never carry fact values."""
+
+
+class BlockedByTombstone(MemgateError):
+    """Raised when a write matches a forgotten value."""
+
+
+class UnknownFact(MemgateError):
+    """Raised when a referenced fact id does not exist."""
+
+
+class DuplicateFact(MemgateError):
+    """Raised when an identical fact already exists."""
+
+
+def normalize(text: str) -> str:
+    """Canonical form used for matching and tombstones.
+
+    NFKC folding, case folding, diacritic stripping, punctuation removal, and
+    whitespace collapsing. This catches recased, respaced, punctuated, and
+    accented variants of the same value. It does not catch paraphrases,
+    synonyms, translations, or values split across fields.
+    """
+    folded = unicodedata.normalize("NFKC", text).casefold()
+    decomposed = unicodedata.normalize("NFKD", folded)
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    cleaned = re.sub(r"[^\w\s]", " ", stripped, flags=re.UNICODE)
+    return " ".join(cleaned.split())
+
+
+def tokens(text: str) -> set[str]:
+    return set(normalize(text).split())
+
+
+@dataclass
+class Fact:
+    id: str
+    subject: str
+    predicate: str
+    value: str
+    tags: tuple[str, ...] = ()
+    derived_from: tuple[str, ...] = ()
+    seq: int = 0
+
+    def public(self) -> dict:
+        return {
+            "id": self.id,
+            "subject": self.subject,
+            "predicate": self.predicate,
+            "value": self.value,
+            "tags": list(self.tags),
+            "derived_from": list(self.derived_from),
+        }
+
+
+@dataclass
+class Receipt:
+    stored: bool
+    fact_id: str | None
+    reason: str
+
+
+@dataclass
+class Hold:
+    scopes: set[str] = field(default_factory=set)  # empty means every scope
+    until: float | None = None
+
+
+class MemoryStore:
+    """In memory store with optional JSON persistence.
+
+    The tombstone salt lives with the store file so tombstones survive a
+    restart. That keeps re ingestion blocking working, and it also means a
+    low entropy forgotten value can be dictionary tested by anyone holding
+    the file. Tombstones block writes. They are not proof of erasure.
+    """
+
+    def __init__(self, clock=time.time, salt: str | None = None):
+        self._clock = clock
+        self._salt = salt or secrets.token_hex(16)
+        self._facts: dict[str, Fact] = {}
+        self._holds: dict[str, Hold] = {}
+        self._tombstones: set[str] = set()
+        self._index: dict[str, set[str]] = {}
+        self._audit: list[dict] = []
+        self._seq = 0
+        self._lock = threading.RLock()
+
+    # -- internals ---------------------------------------------------------
+
+    def _tombstone_key(self, value: str) -> str:
+        return hmac.new(
+            self._salt.encode(), normalize(value).encode(), hashlib.sha256
+        ).hexdigest()
+
+    def _log(self, event: str, count: int) -> None:
+        self._audit.append({"event": event, "count": count, "at": self._clock()})
+
+    def _index_add(self, fact: Fact) -> None:
+        for tok in tokens(f"{fact.subject} {fact.predicate} {fact.value}"):
+            self._index.setdefault(tok, set()).add(fact.id)
+
+    def _index_remove(self, fact: Fact) -> None:
+        for tok in tokens(f"{fact.subject} {fact.predicate} {fact.value}"):
+            ids = self._index.get(tok)
+            if ids:
+                ids.discard(fact.id)
+                if not ids:
+                    del self._index[tok]
+
+    def _dependents(self, root_ids: set[str]) -> set[str]:
+        """Transitive closure of facts derived from any root, roots included."""
+        result = set(root_ids)
+        frontier = set(root_ids)
+        while frontier:
+            nxt = {
+                f.id
+                for f in self._facts.values()
+                if f.id not in result and frontier.intersection(f.derived_from)
+            }
+            result |= nxt
+            frontier = nxt
+        return result
+
+    def _hidden_ids(self, scope: str | None) -> set[str]:
+        now = self._clock()
+        roots = set()
+        for fact_id, hold in self._holds.items():
+            if fact_id not in self._facts:
+                continue
+            if hold.until is not None and now >= hold.until:
+                continue
+            if hold.scopes and scope not in hold.scopes:
+                continue
+            roots.add(fact_id)
+        return self._dependents(roots) if roots else set()
+
+    def _visible(self, scope: str | None) -> list[Fact]:
+        hidden = self._hidden_ids(scope)
+        return [f for f in sorted(self._facts.values(), key=lambda f: f.seq)
+                if f.id not in hidden]
+
+    # -- writes ------------------------------------------------------------
+
+    def remember(
+        self,
+        subject: str,
+        predicate: str,
+        value: str,
+        tags: tuple[str, ...] = (),
+        derived_from: tuple[str, ...] = (),
+        incognito: bool = False,
+    ) -> Receipt:
+        with self._lock:
+            if not subject.strip() or not predicate.strip() or not value.strip():
+                raise MemgateError("subject, predicate, and value are required")
+            if incognito:
+                # Nothing is retained: no fact, no index entry, no tombstone,
+                # no audit detail beyond the event count. The caller can use
+                # the value in the current turn and it ends there.
+                self._log("incognito", 1)
+                return Receipt(stored=False, fact_id=None, reason="incognito")
+            if self._tombstone_key(value) in self._tombstones:
+                raise BlockedByTombstone("value matches a forgotten fact")
+            for parent in derived_from:
+                if parent not in self._facts:
+                    raise UnknownFact("derived_from references an unknown fact")
+            key = (normalize(subject), normalize(predicate), normalize(value))
+            for fact in self._facts.values():
+                if (normalize(fact.subject), normalize(fact.predicate),
+                        normalize(fact.value)) == key:
+                    raise DuplicateFact("identical fact already stored")
+            self._seq += 1
+            fact = Fact(
+                id=f"f{self._seq}",
+                subject=subject,
+                predicate=predicate,
+                value=value,
+                tags=tuple(tags),
+                derived_from=tuple(derived_from),
+                seq=self._seq,
+            )
+            self._facts[fact.id] = fact
+            self._index_add(fact)
+            self._log("remember", 1)
+            return Receipt(stored=True, fact_id=fact.id, reason="stored")
+
+    def forget(self, fact_id: str) -> int:
+        """Remove a fact and every dependent. Returns the removed count."""
+        with self._lock:
+            if fact_id not in self._facts:
+                raise UnknownFact("unknown fact")
+            removed = self._dependents({fact_id})
+            for rid in removed:
+                fact = self._facts.pop(rid)
+                self._index_remove(fact)
+                self._holds.pop(rid, None)
+                self._tombstones.add(self._tombstone_key(fact.value))
+            self._log("forget", len(removed))
+            return len(removed)
+
+    def withhold(
+        self,
+        fact_id: str,
+        scope: str | None = None,
+        until: float | None = None,
+    ) -> None:
+        with self._lock:
+            if fact_id not in self._facts:
+                raise UnknownFact("unknown fact")
+            hold = self._holds.setdefault(fact_id, Hold())
+            if scope is None:
+                hold.scopes = set()
+            else:
+                hold.scopes.add(scope)
+            if until is not None:
+                hold.until = until
+            self._log("withhold", 1)
+
+    def release(self, fact_id: str, scope: str | None = None) -> None:
+        with self._lock:
+            hold = self._holds.get(fact_id)
+            if hold is None:
+                return
+            if scope is None or not hold.scopes:
+                self._holds.pop(fact_id, None)
+            else:
+                hold.scopes.discard(scope)
+                if not hold.scopes:
+                    self._holds.pop(fact_id, None)
+            self._log("release", 1)
+
+    # -- gated reads ---------------------------------------------------------
+
+    def get(self, fact_id: str, scope: str | None = None) -> dict | None:
+        """Hidden and missing facts look the same: both return None."""
+        with self._lock:
+            if fact_id in self._hidden_ids(scope):
+                return None
+            fact = self._facts.get(fact_id)
+            return fact.public() if fact else None
+
+    def search(self, query: str, scope: str | None = None,
+               limit: int = 20) -> list[dict]:
+        with self._lock:
+            query_tokens = tokens(query)
+            if not query_tokens:
+                return []
+            hidden = self._hidden_ids(scope)
+            scored = []
+            for fact in self._facts.values():
+                if fact.id in hidden:
+                    continue
+                overlap = len(query_tokens & tokens(
+                    f"{fact.subject} {fact.predicate} {fact.value}"))
+                if overlap:
+                    scored.append((-overlap, fact.seq, fact))
+            scored.sort(key=lambda item: (item[0], item[1]))
+            return [fact.public() for _, _, fact in scored[:limit]]
+
+    def list_facts(self, scope: str | None = None) -> list[dict]:
+        with self._lock:
+            return [fact.public() for fact in self._visible(scope)]
+
+    def count(self, scope: str | None = None) -> int:
+        with self._lock:
+            return len(self._visible(scope))
+
+    def export(self, scope: str | None = None) -> dict:
+        """Visible facts only. Tombstones, salt, and audit stay behind."""
+        with self._lock:
+            return {"facts": self.list_facts(scope)}
+
+    def audit(self) -> list[dict]:
+        with self._lock:
+            return [dict(entry) for entry in self._audit]
+
+    # -- persistence ---------------------------------------------------------
+
+    def save(self, path: str | Path) -> None:
+        with self._lock:
+            data = {
+                "salt": self._salt,
+                "seq": self._seq,
+                "facts": [
+                    {**f.public(), "seq": f.seq}
+                    for f in sorted(self._facts.values(), key=lambda f: f.seq)
+                ],
+                "holds": {
+                    fid: {"scopes": sorted(h.scopes), "until": h.until}
+                    for fid, h in self._holds.items()
+                },
+                "tombstones": sorted(self._tombstones),
+                "audit": self._audit,
+            }
+            Path(path).write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: str | Path, clock=time.time) -> "MemoryStore":
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        store = cls(clock=clock, salt=data["salt"])
+        store._seq = data["seq"]
+        for raw in data["facts"]:
+            fact = Fact(
+                id=raw["id"], subject=raw["subject"], predicate=raw["predicate"],
+                value=raw["value"], tags=tuple(raw["tags"]),
+                derived_from=tuple(raw["derived_from"]), seq=raw["seq"],
+            )
+            store._facts[fact.id] = fact
+            store._index_add(fact)
+        store._holds = {
+            fid: Hold(scopes=set(h["scopes"]), until=h["until"])
+            for fid, h in data["holds"].items()
+        }
+        store._tombstones = set(data["tombstones"])
+        store._audit = list(data["audit"])
+        return store
