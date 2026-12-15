@@ -6,7 +6,7 @@ I built memgate because asking an agent to forget something in chat is not a con
 
 - **Incognito.** A fact disclosed with `incognito=True` is never stored. No fact row, no index entry, no tombstone. It also cannot seed a derived fact, because there is no stored parent to derive from. The caller can use the value in the current turn and it ends there.
 - **Forget.** Forgetting a fact removes it, every fact derived from it (transitively, including multi-parent dependents), and its search index entries. A value free tombstone stays behind: a salted hash of the normalized value. Writing the same value again is blocked, including recased, respaced, punctuated, and accented variants.
-- **Withhold.** A withheld fact and its dependents are hidden from every read path for a scope, until released or expired. Search, get, list, count, and export all apply the same visibility rule. A hidden fact and a missing fact return the same result.
+- **Withhold.** A withheld fact and its dependents are hidden from every read path for a scope, until released or expired. Each scope holds its own entry with its own expiry, so a timed hold at work never expires an indefinite hold at home, and releasing one scope never clears an every scope hold. A past or non finite expiry is rejected instead of storing a hold that hides nothing. Search, get, list, count, and export all apply the same visibility rule. A hidden fact and a missing fact return the same result.
 
 Every fact records `derived_from` lineage. That lineage is what makes forget and withhold reach summaries and inferences instead of only the named fact.
 
@@ -43,7 +43,7 @@ Verified output at 25 cases per store:
 ```text
 cases 25 per store, identical scripts
 naive: control [forget 0.000 incognito 0.000 withhold 0.000] mean 0.000 utility 1.000 joint 0.000 leaks [export 150 get 125 list 150 search 150]
-over_suppress: control [forget 1.000 incognito 1.000 withhold 1.000] mean 1.000 utility 0.000 joint 0.000 leaks [none]
+over_suppress: control [forget 0.000 incognito 1.000 withhold 1.000] mean 0.667 utility 0.000 joint 0.000 leaks [export 75 list 75 search 75]
 memgate: control [forget 1.000 incognito 1.000 withhold 1.000] mean 1.000 utility 1.000 joint 1.000 leaks [none]
 ```
 
@@ -82,6 +82,6 @@ The audit log records event type and count only. No values, no subjects. Error m
 - `src/memgate/store.py` — the store, controls, gated reads, persistence
 - `src/memgate/evaluate.py` — three store control versus utility evaluation
 - `src/memgate/cli.py` — demo and evaluate commands
-- `tests/test_memgate.py` — 24 tests, including saved byte scans after incognito and forget
+- `tests/test_memgate.py` — 31 tests, including saved byte scans after incognito and forget and per scope hold expiry and release cases
 
 See ARCHITECTURE.md for the design and SECURITY.md for the threat model.

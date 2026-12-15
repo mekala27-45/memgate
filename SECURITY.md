@@ -6,7 +6,7 @@ What it does enforce, inside one store:
 
 - Incognito facts are not persisted by this store and cannot seed derived facts.
 - Forget removes a fact, its transitive dependents, and its index entries, and blocks re ingestion of the same normalized value.
-- Withhold hides a fact and its dependents from search, get, list, count, and export for the held scope.
+- Withhold hides a fact and its dependents from search, get, list, count, and export for the held scope. Hold entries and expiries are per scope, a scoped release never clears an every scope hold, and a past or non finite expiry is rejected.
 - Audit entries and error messages contain no fact values.
 
 What it does not do:
