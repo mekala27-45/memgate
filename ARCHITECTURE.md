@@ -12,7 +12,7 @@ Facts carry `derived_from` lineage. Forget and withhold both operate on the tran
 
 Forget removes rows and index entries, then writes a tombstone per removed value: an HMAC of the normalized value under a per store salt. Normalization folds Unicode form, case, diacritics, punctuation, and whitespace. Re ingestion of a matching value fails with a value free error.
 
-Withhold stores a hold per fact: a scope set (empty means every scope) and an optional expiry. Visibility is computed at read time from holds plus lineage, so release and expiry need no cache invalidation. The clock is injectable for boundary tests.
+Withhold stores one hold entry per scope on a fact, where the empty scope means every scope, and each entry carries its own optional expiry. Expiry is never shared across scopes: a timed work hold cannot expire an indefinite home hold, re withholding a scope replaces its entry so a past expiry cannot linger, and releasing a named scope leaves an every scope hold in place. A past or non finite expiry is rejected at write time. Visibility is computed at read time from holds plus lineage, so release and expiry need no cache invalidation. The clock is injectable for boundary tests. Saved files written with the older shared expiry shape migrate on load, and a malformed hold is rejected rather than guessed at.
 
 Incognito writes nothing. The receipt says so. Because no parent row exists, a derived fact cannot reference it.
 
@@ -26,6 +26,7 @@ Persistence is one JSON file: facts, holds, tombstones, salt, audit. Export is a
 - Index copies surviving forget: index entries are removed with the row, and search probes run in the evaluation.
 - Re ingestion after forget: tombstones, tested across normalization variants and across a restart.
 - Side door reads: count, export, and get by id apply the same visibility rule, and hidden versus missing returns the same result.
+- Hold lifecycle leaks: per scope entries keep expiries separate, scoped release cannot clear an every scope hold, and each case has a regression test that failed against the shared expiry model.
 - Over suppression scoring as control: the evaluation reports utility separately and uses a harmonic joint score.
 - Value leakage through errors or audit: messages and audit entries carry no values, and tests scan saved bytes.
 

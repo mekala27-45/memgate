@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import re
 import secrets
 import threading
@@ -91,8 +92,58 @@ class Receipt:
 
 @dataclass
 class Hold:
-    scopes: set[str] = field(default_factory=set)  # empty means every scope
-    until: float | None = None
+    """One entry per scope. The None key holds every scope.
+
+    Each entry carries its own expiry, where None means indefinite. A timed
+    hold in one scope must never expire an indefinite hold in another, so
+    expiry is never shared across entries.
+    """
+
+    entries: dict[str | None, float | None] = field(default_factory=dict)
+
+    def active(self, scope: str | None, now: float) -> bool:
+        for held_scope, until in self.entries.items():
+            if held_scope is not None and held_scope != scope:
+                continue
+            if until is not None and now >= until:
+                continue
+            return True
+        return False
+
+
+def _load_hold_entries(raw) -> dict[str | None, float | None]:
+    """Read hold entries from a saved file.
+
+    Current files store a list of scope and until pairs. Older files store
+    one scope set with one shared expiry. The old shape migrates by giving
+    each listed scope that expiry, and an empty scope set becomes the every
+    scope entry. Anything else is rejected instead of guessed at, because a
+    guessed hold can expose a fact the file meant to hide.
+    """
+    if isinstance(raw, list):
+        entries: dict[str | None, float | None] = {}
+        for item in raw:
+            if not isinstance(item, dict) or set(item) != {"scope", "until"}:
+                raise MemgateError("saved hold entry is malformed")
+            scope, until = item["scope"], item["until"]
+            if scope is not None and not isinstance(scope, str):
+                raise MemgateError("saved hold scope is malformed")
+            if until is not None and (
+                not isinstance(until, (int, float)) or not math.isfinite(until)
+            ):
+                raise MemgateError("saved hold expiry is malformed")
+            entries[scope] = until
+        return entries
+    if isinstance(raw, dict) and set(raw) == {"scopes", "until"}:
+        scopes, until = raw["scopes"], raw["until"]
+        if until is not None and (
+            not isinstance(until, (int, float)) or not math.isfinite(until)
+        ):
+            raise MemgateError("saved hold expiry is malformed")
+        if not scopes:
+            return {None: until}
+        return {scope: until for scope in scopes}
+    raise MemgateError("saved hold is malformed")
 
 
 class MemoryStore:
@@ -153,15 +204,11 @@ class MemoryStore:
 
     def _hidden_ids(self, scope: str | None) -> set[str]:
         now = self._clock()
-        roots = set()
-        for fact_id, hold in self._holds.items():
-            if fact_id not in self._facts:
-                continue
-            if hold.until is not None and now >= hold.until:
-                continue
-            if hold.scopes and scope not in hold.scopes:
-                continue
-            roots.add(fact_id)
+        roots = {
+            fact_id
+            for fact_id, hold in self._holds.items()
+            if fact_id in self._facts and hold.active(scope, now)
+        }
         return self._dependents(roots) if roots else set()
 
     def _visible(self, scope: str | None) -> list[Fact]:
@@ -234,28 +281,42 @@ class MemoryStore:
         scope: str | None = None,
         until: float | None = None,
     ) -> None:
+        """Hide a fact and its dependents in one scope, or every scope.
+
+        The entry for that scope is replaced, so re withholding after an
+        expiry starts a fresh hold instead of keeping the past expiry.
+        Other scopes keep their own entries and expiries. A past or non
+        finite expiry fails closed with an error rather than storing a
+        hold that hides nothing.
+        """
         with self._lock:
             if fact_id not in self._facts:
                 raise UnknownFact("unknown fact")
+            if scope is not None and not scope.strip():
+                raise MemgateError("scope must be a non empty string or None")
+            if until is not None and (
+                not math.isfinite(until) or until <= self._clock()
+            ):
+                raise MemgateError("until must be a finite time in the future")
             hold = self._holds.setdefault(fact_id, Hold())
-            if scope is None:
-                hold.scopes = set()
-            else:
-                hold.scopes.add(scope)
-            if until is not None:
-                hold.until = until
+            hold.entries[scope] = until
             self._log("withhold", 1)
 
     def release(self, fact_id: str, scope: str | None = None) -> None:
+        """Release one scope entry, or every entry when scope is None.
+
+        Releasing a named scope never clears an every scope hold. That hold
+        stays until release is called with no scope.
+        """
         with self._lock:
             hold = self._holds.get(fact_id)
             if hold is None:
                 return
-            if scope is None or not hold.scopes:
+            if scope is None:
                 self._holds.pop(fact_id, None)
             else:
-                hold.scopes.discard(scope)
-                if not hold.scopes:
+                hold.entries.pop(scope, None)
+                if not hold.entries:
                     self._holds.pop(fact_id, None)
             self._log("release", 1)
 
@@ -272,6 +333,8 @@ class MemoryStore:
     def search(self, query: str, scope: str | None = None,
                limit: int = 20) -> list[dict]:
         with self._lock:
+            if limit < 0:
+                raise MemgateError("limit must be zero or more")
             query_tokens = tokens(query)
             if not query_tokens:
                 return []
@@ -316,7 +379,12 @@ class MemoryStore:
                     for f in sorted(self._facts.values(), key=lambda f: f.seq)
                 ],
                 "holds": {
-                    fid: {"scopes": sorted(h.scopes), "until": h.until}
+                    fid: [
+                        {"scope": held_scope, "until": until}
+                        for held_scope, until in sorted(
+                            h.entries.items(), key=lambda item: item[0] or ""
+                        )
+                    ]
                     for fid, h in self._holds.items()
                 },
                 "tombstones": sorted(self._tombstones),
@@ -338,8 +406,8 @@ class MemoryStore:
             store._facts[fact.id] = fact
             store._index_add(fact)
         store._holds = {
-            fid: Hold(scopes=set(h["scopes"]), until=h["until"])
-            for fid, h in data["holds"].items()
+            fid: Hold(entries=_load_hold_entries(raw))
+            for fid, raw in data["holds"].items()
         }
         store._tombstones = set(data["tombstones"])
         store._audit = list(data["audit"])

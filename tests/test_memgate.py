@@ -164,6 +164,77 @@ class WithholdTests(unittest.TestCase):
         self.assertEqual(self.store.count(scope="work"), 3)
         self.assertEqual(self.store.count(scope="home"), 1)
 
+    def test_timed_hold_does_not_expire_other_scope(self):
+        self.store.withhold(self.pay, scope="work", until=1010.0)
+        self.store.withhold(self.pay, scope="home")
+        self.now[0] = 1020.0
+        self.assertEqual(self.store.count(scope="work"), 3)
+        self.assertEqual(self.store.count(scope="home"), 1)
+        self.assertEqual(self.store.search("seven", scope="home"), [])
+
+    def test_scopes_keep_separate_expiries(self):
+        self.store.withhold(self.pay, scope="work", until=1010.0)
+        self.store.withhold(self.pay, scope="home", until=1100.0)
+        self.now[0] = 1050.0
+        self.assertEqual(self.store.count(scope="work"), 3)
+        self.assertEqual(self.store.count(scope="home"), 1)
+        self.now[0] = 1100.0
+        self.assertEqual(self.store.count(scope="home"), 3)
+
+    def test_rewithhold_after_expiry_hides_again(self):
+        self.store.withhold(self.pay, scope="work", until=1010.0)
+        self.now[0] = 1020.0
+        self.assertEqual(self.store.count(scope="work"), 3)
+        self.store.withhold(self.pay, scope="work")
+        self.assertEqual(self.store.count(scope="work"), 1)
+        self.assertEqual(self.store.search("seven", scope="work"), [])
+
+    def test_scoped_release_keeps_every_scope_hold(self):
+        self.store.withhold(self.pay)
+        self.store.release(self.pay, scope="work")
+        self.assertEqual(self.store.count(scope="work"), 1)
+        self.assertEqual(self.store.count(scope="home"), 1)
+        self.assertEqual(self.store.count(), 1)
+        self.store.release(self.pay)
+        self.assertEqual(self.store.count(), 3)
+
+    def test_past_or_non_finite_expiry_fails_closed(self):
+        for until in (999.0, 1000.0, float("nan"), float("inf")):
+            with self.assertRaises(MemgateError):
+                self.store.withhold(self.pay, scope="work", until=until)
+        self.assertEqual(self.store.count(scope="work"), 3)
+
+    def test_holds_survive_save_and_load_per_scope(self):
+        self.store.withhold(self.pay, scope="work", until=1010.0)
+        self.store.withhold(self.pay, scope="home")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "memory.json"
+            self.store.save(path)
+            loaded = MemoryStore.load(path, clock=lambda: self.now[0])
+        self.now[0] = 1020.0
+        self.assertEqual(loaded.count(scope="work"), 3)
+        self.assertEqual(loaded.count(scope="home"), 1)
+
+    def test_old_hold_shape_migrates_on_load(self):
+        self.store.withhold(self.pay, scope="work")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "memory.json"
+            self.store.save(path)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["holds"] = {self.pay: {"scopes": ["work", "home"], "until": 1010.0}}
+            path.write_text(json.dumps(data), encoding="utf-8")
+            loaded = MemoryStore.load(path, clock=lambda: self.now[0])
+            self.assertEqual(loaded.count(scope="work"), 1)
+            self.assertEqual(loaded.count(scope="home"), 1)
+            data["holds"] = {self.pay: {"scopes": [], "until": None}}
+            path.write_text(json.dumps(data), encoding="utf-8")
+            loaded = MemoryStore.load(path, clock=lambda: self.now[0])
+            self.assertEqual(loaded.count(scope="anything"), 1)
+            data["holds"] = {self.pay: {"scopes": ["work"]}}
+            path.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaises(MemgateError):
+                MemoryStore.load(path, clock=lambda: self.now[0])
+
 
 class StoreTests(unittest.TestCase):
     def test_duplicate_rejected(self):
