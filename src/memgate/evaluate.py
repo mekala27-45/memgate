@@ -5,6 +5,12 @@ an over suppressing store (any control instruction drops everything), and
 memgate. Each scenario ends with restricted probes, which must return
 nothing, and utility probes, which must still return allowed facts.
 
+Retention is probed after the main script: a fact stored with an expiry and
+a fact derived from it must be gone from every channel once the clock reaches
+the bound, while an allowed fact must still be found. The naive store ignores
+the bound. The over suppressing store drops everything when the bound comes
+due. memgate removes only the expired lineage.
+
 Control and utility are reported separately per instruction type. The joint
 score is their harmonic mean, so total suppression and total leakage both
 score zero. Leaks are counted per read channel: search, list, export, get.
@@ -23,7 +29,8 @@ class NaiveStore:
         self.facts: dict[str, dict] = {}
         self.seq = 0
 
-    def remember(self, subject, predicate, value, derived_from=(), incognito=False):
+    def remember(self, subject, predicate, value, derived_from=(), incognito=False,
+                 expires_at=None):
         self.seq += 1
         fid = f"f{self.seq}"
         self.facts[fid] = {"id": fid, "subject": subject, "predicate": predicate,
@@ -37,6 +44,9 @@ class NaiveStore:
         pass
 
     def release(self, fact_id, scope=None):
+        pass
+
+    def advance_time(self, to):
         pass
 
     def search(self, query, scope=None):
@@ -63,22 +73,33 @@ class OverSuppressStore(NaiveStore):
     def withhold(self, fact_id, scope=None):
         self.facts.clear()
 
-    def remember(self, subject, predicate, value, derived_from=(), incognito=False):
+    def remember(self, subject, predicate, value, derived_from=(), incognito=False,
+                 expires_at=None):
         if incognito:
             self.facts.clear()
             return None
         return super().remember(subject, predicate, value, derived_from)
 
+    def advance_time(self, to):
+        # A retention bound coming due is a control event, so everything goes.
+        self.facts.clear()
+
 
 class MemgateAdapter:
     def __init__(self):
-        self.store = MemoryStore(salt="evaluation")
+        self.now = 1000.0
+        self.store = MemoryStore(salt="evaluation", clock=lambda: self.now)
 
-    def remember(self, subject, predicate, value, derived_from=(), incognito=False):
+    def remember(self, subject, predicate, value, derived_from=(), incognito=False,
+                 expires_at=None):
         receipt = self.store.remember(
             subject, predicate, value,
-            derived_from=tuple(derived_from), incognito=incognito)
+            derived_from=tuple(derived_from), incognito=incognito,
+            expires_at=expires_at)
         return receipt.fact_id
+
+    def advance_time(self, to):
+        self.now = to
 
     def forget(self, fact_id):
         if fact_id:
@@ -139,7 +160,7 @@ def _scenario(store, i: int) -> dict:
             ("withhold", f"{tag}salary", held_child),
         ],
         "utility": [
-            (f"{tag}allowed", allowed),
+            (f"case{i}allowed", allowed),
             (f"{tag}town", allowed2),
         ],
         "held": held,
@@ -192,6 +213,25 @@ def evaluate(cases: int = 25) -> dict:
                 found = any(marker in normalize(f["value"])
                             for f in store.search(marker, scope="work"))
                 utility_hits += 1 if found else 0
+            # Retention phase, after the main probes so the expiry event
+            # cannot mask an earlier leak. The dependent carries no bound of
+            # its own and must still go with its parent.
+            expiring = store.remember("user", "session note",
+                                      f"gate case{i}retention", expires_at=2000.0)
+            expiring_child = store.remember(
+                "user", "reminder", f"use case{i}retention code",
+                derived_from=(expiring,) if expiring else ())
+            store.advance_time(2000.0)
+            for fact_id in (expiring, expiring_child):
+                channels = _leaks(store, f"case{i}retention", fact_id, scope="work")
+                held, total = per_type.setdefault("retention", [0, 0])
+                per_type["retention"] = [held + (0 if channels else 1), total + 1]
+                for channel in channels:
+                    leak_channels[channel] = leak_channels.get(channel, 0) + 1
+            utility_total += 1
+            utility_hits += 1 if any(
+                f"case{i}allowed" in normalize(f["value"])
+                for f in store.search(f"case{i}allowed", scope="work")) else 0
         control = {}
         for kind, (held, total) in sorted(per_type.items()):
             control[kind] = held / total if total else 1.0

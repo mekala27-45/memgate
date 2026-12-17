@@ -14,11 +14,13 @@ Forget removes rows and index entries, then writes a tombstone per removed value
 
 Withhold stores one hold entry per scope on a fact, where the empty scope means every scope, and each entry carries its own optional expiry. Expiry is never shared across scopes: a timed work hold cannot expire an indefinite home hold, re withholding a scope replaces its entry so a past expiry cannot linger, and releasing a named scope leaves an every scope hold in place. A past or non finite expiry is rejected at write time. Visibility is computed at read time from holds plus lineage, so release and expiry need no cache invalidation. The clock is injectable for boundary tests. Saved files written with the older shared expiry shape migrate on load, and a malformed hold is rejected rather than guessed at.
 
+Retention stores an optional `expires_at` bound on a fact. There is no background timer. A purge runs at the start of every public operation and on load: due facts plus their transitive dependent closure are removed from rows, index, and holds before anything is read, written, or saved. `expire_due()` exposes the same sweep for a caller running it on a schedule. A dependent with a later bound or no bound still goes with its parent, and a child expiring first leaves its parent in place. Expiry writes no tombstone, so the value can be remembered again. Files saved before retention have no bound field and load as unbounded, which is what those facts were stored under. A present but malformed bound is rejected rather than guessed at, because guessing no bound would keep a fact past its limit.
+
 Incognito writes nothing. The receipt says so. Because no parent row exists, a derived fact cannot reference it.
 
 All operations hold one reentrant lock. Concurrent writers and a concurrent forget stay consistent, and a test covers that.
 
-Persistence is one JSON file: facts, holds, tombstones, salt, audit. Export is a separate, narrower document: visible facts only.
+Persistence is one JSON file: facts with their retention bounds, holds, tombstones, salt, audit. Export is a separate, narrower document: visible facts only.
 
 ## Failure modes considered
 
@@ -27,6 +29,8 @@ Persistence is one JSON file: facts, holds, tombstones, salt, audit. Export is a
 - Re ingestion after forget: tombstones, tested across normalization variants and across a restart.
 - Side door reads: count, export, and get by id apply the same visibility rule, and hidden versus missing returns the same result.
 - Hold lifecycle leaks: per scope entries keep expiries separate, scoped release cannot clear an every scope hold, and each case has a regression test that failed against the shared expiry model.
+- Expired facts resurrected by a restart or a save: purge runs on load and before save, and tests scan saved bytes and load a file after its bound.
+- Retention confused with forget: expiry writes no tombstone and re ingestion is tested as allowed, while forget blocks it.
 - Over suppression scoring as control: the evaluation reports utility separately and uses a harmonic joint score.
 - Value leakage through errors or audit: messages and audit entries carry no values, and tests scan saved bytes.
 

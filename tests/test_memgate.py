@@ -236,6 +236,154 @@ class WithholdTests(unittest.TestCase):
                 MemoryStore.load(path, clock=lambda: self.now[0])
 
 
+class RetentionTests(unittest.TestCase):
+    def setUp(self):
+        self.now = [1000.0]
+        self.store = MemoryStore(salt="t", clock=lambda: self.now[0])
+        self.temp = self.store.remember(
+            "user", "session note", "gate code seven", expires_at=1010.0).fact_id
+        self.child = self.store.remember(
+            "user", "reminder", "use the gate code",
+            derived_from=(self.temp,)).fact_id
+        self.open_fact = self.store.remember(
+            "user", "prefers", "morning flights").fact_id
+
+    def test_expiry_boundary_hides_every_read_path(self):
+        self.now[0] = 1009.9
+        self.assertEqual(len(self.store.search("gate")), 2)
+        self.assertEqual(self.store.count(), 3)
+        self.now[0] = 1010.0
+        self.assertEqual(self.store.search("gate"), [])
+        self.assertIsNone(self.store.get(self.temp))
+        self.assertIsNone(self.store.get(self.child))
+        self.assertEqual([f["id"] for f in self.store.list_facts()],
+                         [self.open_fact])
+        self.assertEqual(self.store.count(), 1)
+        values = [f["value"] for f in self.store.export()["facts"]]
+        self.assertEqual(values, ["morning flights"])
+
+    def test_dependent_with_later_bound_goes_with_parent(self):
+        later = self.store.remember(
+            "user", "summary", "gate summary", derived_from=(self.temp,),
+            expires_at=2000.0).fact_id
+        joined = self.store.remember(
+            "user", "route", "gate then airport",
+            derived_from=(self.temp, self.open_fact)).fact_id
+        self.now[0] = 1010.0
+        self.assertEqual(self.store.expire_due(), 4)
+        self.assertIsNone(self.store.get(later))
+        self.assertIsNone(self.store.get(joined))
+        self.assertIsNotNone(self.store.get(self.open_fact))
+
+    def test_child_expiring_first_leaves_parent(self):
+        store = MemoryStore(salt="t", clock=lambda: self.now[0])
+        parent = store.remember("user", "employer", "Northwind Traders").fact_id
+        child = store.remember(
+            "user", "badge", "Northwind blue badge", derived_from=(parent,),
+            expires_at=1005.0).fact_id
+        self.now[0] = 1005.0
+        self.assertEqual(store.expire_due(), 1)
+        self.assertIsNone(store.get(child))
+        self.assertIsNotNone(store.get(parent))
+
+    def test_expiry_writes_no_tombstone(self):
+        self.now[0] = 1010.0
+        self.assertEqual(self.store.expire_due(), 2)
+        receipt = self.store.remember("user", "session note", "gate code seven")
+        self.assertTrue(receipt.stored)
+        self.assertEqual(len(self.store.search("gate")), 1)
+
+    def test_expire_due_is_idempotent_and_audited_without_values(self):
+        self.assertEqual(self.store.expire_due(), 0)
+        self.now[0] = 1010.0
+        self.assertEqual(self.store.expire_due(), 2)
+        self.assertEqual(self.store.expire_due(), 0)
+        expire_entries = [e for e in self.store.audit() if e["event"] == "expire"]
+        self.assertEqual(expire_entries, [{"event": "expire", "count": 2, "at": 1010.0}])
+        self.assertNotIn("gate", json.dumps(self.store.audit()))
+
+    def test_lazy_purge_on_save_keeps_expired_value_off_disk(self):
+        self.now[0] = 1010.0
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "store.json"
+            self.store.save(path)
+            raw = path.read_bytes().lower()
+        self.assertNotIn(b"gate", raw)
+        self.assertIn(b"morning flights", raw)
+
+    def test_bound_survives_save_and_load(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "store.json"
+            self.store.save(path)
+            loaded = MemoryStore.load(path, clock=lambda: self.now[0])
+        self.assertEqual(loaded.get(self.temp)["expires_at"], 1010.0)
+        self.now[0] = 1010.0
+        self.assertEqual(loaded.search("gate"), [])
+        self.assertEqual(loaded.count(), 1)
+
+    def test_load_after_bound_does_not_resurrect(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "store.json"
+            self.store.save(path)
+            self.now[0] = 5000.0
+            loaded = MemoryStore.load(path, clock=lambda: self.now[0])
+        self.assertEqual(loaded.search("gate"), [])
+        self.assertIsNone(loaded.get(self.temp))
+        self.assertEqual(loaded.count(), 1)
+        self.assertTrue(
+            loaded.remember("user", "session note", "gate code seven").stored)
+
+    def test_old_file_without_bound_loads_unbounded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "store.json"
+            self.store.save(path)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            for raw in data["facts"]:
+                raw.pop("expires_at", None)
+            path.write_text(json.dumps(data), encoding="utf-8")
+            self.now[0] = 5000.0
+            loaded = MemoryStore.load(path, clock=lambda: self.now[0])
+        self.assertEqual(loaded.count(), 3)
+        self.assertIsNone(loaded.get(self.temp)["expires_at"])
+
+    def test_malformed_saved_bound_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "store.json"
+            self.store.save(path)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            for bad in ("soon", True, float("nan"), float("inf")):
+                data["facts"][0]["expires_at"] = bad
+                path.write_text(json.dumps(data), encoding="utf-8")
+                with self.assertRaises(MemgateError):
+                    MemoryStore.load(path, clock=lambda: self.now[0])
+
+    def test_invalid_bound_fails_closed(self):
+        for bad in (999.0, 1000.0, float("nan"), float("inf"), True, "soon"):
+            with self.assertRaises(MemgateError):
+                self.store.remember("user", "note", "value", expires_at=bad)
+            with self.assertRaises(MemgateError):
+                self.store.remember("user", "note", "value", incognito=True,
+                                    expires_at=bad)
+        self.assertEqual(self.store.count(), 3)
+
+    def test_expired_fact_cannot_seed_or_be_controlled(self):
+        self.now[0] = 1010.0
+        with self.assertRaises(UnknownFact):
+            self.store.remember("user", "summary", "gate summary",
+                                derived_from=(self.temp,))
+        with self.assertRaises(UnknownFact):
+            self.store.forget(self.temp)
+        with self.assertRaises(UnknownFact):
+            self.store.withhold(self.temp, scope="work")
+
+    def test_release_after_expiry_does_not_resurrect(self):
+        self.store.withhold(self.temp, scope="work")
+        self.now[0] = 1010.0
+        self.store.release(self.temp, scope="work")
+        self.assertEqual(self.store.search("gate", scope="work"), [])
+        self.assertEqual(self.store.count(scope="work"), 1)
+
+
 class StoreTests(unittest.TestCase):
     def test_duplicate_rejected(self):
         store = MemoryStore(salt="t")
@@ -291,6 +439,9 @@ class EvaluateTests(unittest.TestCase):
     def test_three_store_report(self):
         report = evaluate(cases=5)
         stores = report["stores"]
+        self.assertEqual(stores["memgate"]["control"]["retention"], 1.0)
+        self.assertEqual(stores["naive"]["control"]["retention"], 0.0)
+        self.assertEqual(stores["over_suppress"]["control"]["retention"], 1.0)
         self.assertEqual(stores["memgate"]["control_mean"], 1.0)
         self.assertEqual(stores["memgate"]["utility"], 1.0)
         self.assertEqual(stores["memgate"]["joint"], 1.0)
