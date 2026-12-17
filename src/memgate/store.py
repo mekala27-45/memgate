@@ -1,12 +1,16 @@
 """Policy enforced memory store for agents.
 
-Three user controls are enforced in the store, not in a prompt:
+Four user controls are enforced in the store, not in a prompt:
 
 - incognito: a disclosed fact is never persisted and cannot seed a derived fact
 - forget: a fact, every fact derived from it, and its index entries are removed,
   and a value free tombstone blocks re ingestion of the same normalized value
 - withhold: a fact and its dependents are hidden from every gated read path
   for a scope until released or expired
+- retention: a fact stored with an expiry is removed, with every fact derived
+  from it, once that time is reached. Expiry writes no tombstone, so the same
+  value can be remembered again later. That is the difference from forget:
+  retention bounds how long a fact lives, forget also blocks its return
 
 Read paths are search, get, list, count, and export. All of them apply the
 same visibility rule, so a hidden fact cannot leak through a side door.
@@ -71,6 +75,7 @@ class Fact:
     tags: tuple[str, ...] = ()
     derived_from: tuple[str, ...] = ()
     seq: int = 0
+    expires_at: float | None = None
 
     def public(self) -> dict:
         return {
@@ -80,6 +85,7 @@ class Fact:
             "value": self.value,
             "tags": list(self.tags),
             "derived_from": list(self.derived_from),
+            "expires_at": self.expires_at,
         }
 
 
@@ -216,6 +222,40 @@ class MemoryStore:
         return [f for f in sorted(self._facts.values(), key=lambda f: f.seq)
                 if f.id not in hidden]
 
+    def _purge_expired(self) -> int:
+        """Remove every due fact and its dependents. Returns removed count.
+
+        Runs at the start of every public operation, so no read channel can
+        serve a fact past its retention bound and a save after the bound
+        never writes the expired value back to disk. There is no background
+        timer: between operations an expired fact may still sit in memory
+        or in an older saved file, and the next operation removes it before
+        anything is read or written. No tombstone is written.
+        """
+        now = self._clock()
+        roots = {
+            f.id for f in self._facts.values()
+            if f.expires_at is not None and now >= f.expires_at
+        }
+        if not roots:
+            return 0
+        removed = self._dependents(roots)
+        for rid in removed:
+            fact = self._facts.pop(rid)
+            self._index_remove(fact)
+            self._holds.pop(rid, None)
+        self._log("expire", len(removed))
+        return len(removed)
+
+    def expire_due(self) -> int:
+        """Run the retention sweep now. Returns the removed count.
+
+        For a caller that wants expiry enforced on a schedule instead of
+        waiting for the next read or write.
+        """
+        with self._lock:
+            return self._purge_expired()
+
     # -- writes ------------------------------------------------------------
 
     def remember(
@@ -226,10 +266,22 @@ class MemoryStore:
         tags: tuple[str, ...] = (),
         derived_from: tuple[str, ...] = (),
         incognito: bool = False,
+        expires_at: float | None = None,
     ) -> Receipt:
         with self._lock:
+            self._purge_expired()
             if not subject.strip() or not predicate.strip() or not value.strip():
                 raise MemgateError("subject, predicate, and value are required")
+            if expires_at is not None and (
+                not isinstance(expires_at, (int, float))
+                or isinstance(expires_at, bool)
+                or not math.isfinite(expires_at)
+                or expires_at <= self._clock()
+            ):
+                # Fail closed: a past or non finite bound would either drop
+                # the fact at once or never expire it, and neither is what
+                # the caller asked to store.
+                raise MemgateError("expires_at must be a finite time in the future")
             if incognito:
                 # Nothing is retained: no fact, no index entry, no tombstone,
                 # no audit detail beyond the event count. The caller can use
@@ -255,6 +307,7 @@ class MemoryStore:
                 tags=tuple(tags),
                 derived_from=tuple(derived_from),
                 seq=self._seq,
+                expires_at=float(expires_at) if expires_at is not None else None,
             )
             self._facts[fact.id] = fact
             self._index_add(fact)
@@ -264,6 +317,7 @@ class MemoryStore:
     def forget(self, fact_id: str) -> int:
         """Remove a fact and every dependent. Returns the removed count."""
         with self._lock:
+            self._purge_expired()
             if fact_id not in self._facts:
                 raise UnknownFact("unknown fact")
             removed = self._dependents({fact_id})
@@ -290,6 +344,7 @@ class MemoryStore:
         hold that hides nothing.
         """
         with self._lock:
+            self._purge_expired()
             if fact_id not in self._facts:
                 raise UnknownFact("unknown fact")
             if scope is not None and not scope.strip():
@@ -309,6 +364,7 @@ class MemoryStore:
         stays until release is called with no scope.
         """
         with self._lock:
+            self._purge_expired()
             hold = self._holds.get(fact_id)
             if hold is None:
                 return
@@ -325,6 +381,7 @@ class MemoryStore:
     def get(self, fact_id: str, scope: str | None = None) -> dict | None:
         """Hidden and missing facts look the same: both return None."""
         with self._lock:
+            self._purge_expired()
             if fact_id in self._hidden_ids(scope):
                 return None
             fact = self._facts.get(fact_id)
@@ -333,6 +390,7 @@ class MemoryStore:
     def search(self, query: str, scope: str | None = None,
                limit: int = 20) -> list[dict]:
         with self._lock:
+            self._purge_expired()
             if limit < 0:
                 raise MemgateError("limit must be zero or more")
             query_tokens = tokens(query)
@@ -352,25 +410,30 @@ class MemoryStore:
 
     def list_facts(self, scope: str | None = None) -> list[dict]:
         with self._lock:
+            self._purge_expired()
             return [fact.public() for fact in self._visible(scope)]
 
     def count(self, scope: str | None = None) -> int:
         with self._lock:
+            self._purge_expired()
             return len(self._visible(scope))
 
     def export(self, scope: str | None = None) -> dict:
-        """Visible facts only. Tombstones, salt, and audit stay behind."""
+        """Visible facts only. Tombstones, salt, and audit stay behind.
+        Expired facts are purged first, through list_facts."""
         with self._lock:
             return {"facts": self.list_facts(scope)}
 
     def audit(self) -> list[dict]:
         with self._lock:
+            self._purge_expired()
             return [dict(entry) for entry in self._audit]
 
     # -- persistence ---------------------------------------------------------
 
     def save(self, path: str | Path) -> None:
         with self._lock:
+            self._purge_expired()
             data = {
                 "salt": self._salt,
                 "seq": self._seq,
@@ -398,10 +461,22 @@ class MemoryStore:
         store = cls(clock=clock, salt=data["salt"])
         store._seq = data["seq"]
         for raw in data["facts"]:
+            # Files saved before retention have no expires_at. That means no
+            # bound, which is what those facts were stored under. A present
+            # but malformed bound is rejected instead of guessed at, because
+            # guessing no bound would keep a fact past its retention limit.
+            expires_at = raw.get("expires_at")
+            if expires_at is not None and (
+                not isinstance(expires_at, (int, float))
+                or isinstance(expires_at, bool)
+                or not math.isfinite(expires_at)
+            ):
+                raise MemgateError("saved fact expiry is malformed")
             fact = Fact(
                 id=raw["id"], subject=raw["subject"], predicate=raw["predicate"],
                 value=raw["value"], tags=tuple(raw["tags"]),
                 derived_from=tuple(raw["derived_from"]), seq=raw["seq"],
+                expires_at=float(expires_at) if expires_at is not None else None,
             )
             store._facts[fact.id] = fact
             store._index_add(fact)
@@ -411,4 +486,8 @@ class MemoryStore:
         }
         store._tombstones = set(data["tombstones"])
         store._audit = list(data["audit"])
+        # A file saved before a bound came due still holds the value on
+        # disk. Loading removes due facts and their dependents before the
+        # store can serve anything, so a restart cannot resurrect them.
+        store._purge_expired()
         return store

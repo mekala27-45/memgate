@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "memgate"
 version = "0.1.0"
-description = "Policy enforced memory store for agents: incognito, forget, and withhold enforced in the store"
+description = "Policy enforced memory store for agents: incognito, forget, withhold, and retention expiry enforced in the store"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }

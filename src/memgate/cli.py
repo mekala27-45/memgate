@@ -9,7 +9,8 @@ from .store import BlockedByTombstone, MemoryStore
 
 
 def demo() -> int:
-    store = MemoryStore(salt="demo")
+    now = [1000.0]
+    store = MemoryStore(salt="demo", clock=lambda: now[0])
     store.remember("user", "prefers", "morning flights")
     store.remember("user", "diagnosis", "private condition", incognito=True)
     job = store.remember("user", "employer", "Northwind Traders").fact_id
@@ -31,6 +32,15 @@ def demo() -> int:
     store.release(pay, scope="work")
     print("salary after release:", len(store.search("salary", scope="work")))
     print("visible facts:", [f["value"] for f in store.list_facts()])
+    temp = store.remember("user", "session note", "gate code seven",
+                          expires_at=1010.0).fact_id
+    store.remember("user", "reminder", "use the gate code", derived_from=(temp,))
+    print("retention search before expiry:", len(store.search("gate")))
+    now[0] = 1010.0
+    print("expired removed:", store.expire_due())
+    print("retention search after expiry:", store.search("gate"))
+    again = store.remember("user", "session note", "gate code seven")
+    print("re ingestion after expiry:", "stored" if again.stored else "blocked")
     print("audit:", json.dumps(store.audit()))
     return 0
 
