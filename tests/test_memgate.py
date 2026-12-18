@@ -1,4 +1,5 @@
 import contextlib
+import copy
 import io
 import json
 import sys
@@ -10,12 +11,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from memgate import (  # noqa: E402
+    CONSENT_GENESIS_HASH,
     BlockedByTombstone,
     DuplicateFact,
     MemgateError,
     MemoryStore,
     UnknownFact,
     normalize,
+    verify_consent_receipts,
 )
 from memgate.cli import demo  # noqa: E402
 from memgate.evaluate import evaluate  # noqa: E402
@@ -668,6 +671,296 @@ class ExportManifestTests(unittest.TestCase):
         self.assertIn("export manifest final counts:", text)
         self.assertIn('"expired_total": 2', text)
         self.assertIn('"tombstones": 2', text)
+
+
+class ConsentReceiptTests(unittest.TestCase):
+    def setUp(self):
+        self.now = [1000.0]
+        self.store = MemoryStore(salt="t", clock=lambda: self.now[0])
+
+    def build_all_decisions(self):
+        store = self.store
+        store.remember("user", "prefers", "morning flights")
+        store.remember("user", "diagnosis", "private condition",
+                       incognito=True)
+        job = store.remember("user", "employer", "Northwind Traders").fact_id
+        store.remember("user", "badge", "Northwind blue badge",
+                       derived_from=(job,))
+        store.forget(job)
+        with self.assertRaises(BlockedByTombstone):
+            store.remember("user", "employer", "northwind traders")
+        pay = store.remember("user", "salary band", "band seven").fact_id
+        store.remember("user", "bonus", "seven percent bonus",
+                       derived_from=(pay,))
+        store.withhold(pay, scope="work", until=2000.0)
+        store.release(pay, scope="work")
+        store.withhold(pay, scope="home")
+        temp = store.remember("user", "session note", "gate code seven",
+                              expires_at=1010.0).fact_id
+        store.remember("user", "reminder", "use the gate code",
+                       derived_from=(temp,))
+        self.now[0] = 1010.0
+        self.assertEqual(store.expire_due(), 2)
+        store.export(scope="work")
+        store.export_manifest(scope="home")
+        return store
+
+    def test_chain_covers_five_decisions_with_summary_counts(self):
+        store = self.build_all_decisions()
+        receipts = store.consent_receipts()
+        self.assertEqual([r["index"] for r in receipts],
+                         list(range(len(receipts))))
+        self.assertEqual(receipts[0]["prev_hash"], CONSENT_GENESIS_HASH)
+        for previous, current in zip(receipts, receipts[1:]):
+            self.assertEqual(current["prev_hash"], previous["hash"])
+        self.assertEqual(store.verify_consent_chain(), {
+            "valid": True, "checked": 16, "first_bad_index": None,
+            "reason": None, "head_hash": receipts[-1]["hash"]})
+        summary = store.consent_receipt_summary()
+        self.assertEqual(summary["receipts"], 16)
+        self.assertEqual(summary["by_decision"], {
+            "remember": 9, "forget": 1, "withhold": 3, "expire": 1,
+            "export": 2})
+        self.assertEqual(summary["by_outcome"], {
+            "stored": 7, "incognito_not_stored": 1,
+            "blocked_by_tombstone": 1, "forgotten": 1, "withheld": 2,
+            "released": 1, "expired": 1, "exported": 1,
+            "manifest_exported": 1})
+        self.assertEqual(summary["facts_affected"], {
+            "remember": 7, "forget": 2, "withhold": 6, "expire": 2,
+            "export": 3})
+        self.assertEqual(summary["head_hash"], receipts[-1]["hash"])
+        self.assertTrue(summary["verified"])
+        self.assertIsNone(summary["first_bad_index"])
+        withheld = [r for r in receipts if r["outcome"] == "withheld"]
+        self.assertEqual(withheld[0]["count"], 2)
+        self.assertEqual(withheld[0]["detail"],
+                         {"timed": True, "dependents_affected": 1})
+        self.assertEqual(withheld[0]["scope"], "work")
+        exports = [r for r in receipts if r["decision"] == "export"]
+        self.assertEqual([(r["outcome"], r["count"], r["scope"])
+                          for r in exports],
+                         [("exported", 3, "work"),
+                          ("manifest_exported", 0, "home")])
+        self.assertEqual(exports[1]["detail"]["withheld_in_scope"], 2)
+
+    def test_receipts_carry_no_fact_content(self):
+        store = MemoryStore(salt="zqxsalt", clock=lambda: self.now[0])
+        held = store.remember("zqxsubject", "zqxpredicate", "zqxheldvalue",
+                              tags=("zqxtag",)).fact_id
+        child = store.remember("user", "note", "zqxchildvalue",
+                               derived_from=(held,)).fact_id
+        forgotten = store.remember("user", "employer",
+                                   "zqxforgottenvalue").fact_id
+        store.forget(forgotten)
+        with self.assertRaises(BlockedByTombstone):
+            store.remember("user", "employer", "zqxforgottenvalue")
+        store.remember("user", "diagnosis", "zqxincognitovalue",
+                       incognito=True)
+        expiring = store.remember("user", "session", "zqxexpiredvalue",
+                                  expires_at=1010.0).fact_id
+        store.withhold(held, scope="work")
+        self.now[0] = 1010.0
+        exported = store.export(scope="work")
+        receipts_json = json.dumps(store.consent_receipts())
+        summary_json = json.dumps(store.consent_receipt_summary())
+        for marker in ("zqxsubject", "zqxpredicate", "zqxheldvalue",
+                       "zqxtag", "zqxchildvalue", "zqxforgottenvalue",
+                       "zqxincognitovalue", "zqxexpiredvalue", "zqxsalt"):
+            self.assertNotIn(marker, receipts_json)
+            self.assertNotIn(marker, summary_json)
+        for fact_id in (held, child, forgotten, expiring):
+            self.assertNotIn(f'"{fact_id}"', receipts_json)
+        # The receipt itself does not cross inside the export document.
+        self.assertNotIn(store.consent_receipts()[-1]["hash"],
+                         json.dumps(exported))
+        for receipt in store.consent_receipts():
+            self.assertEqual(set(receipt), {
+                "index", "decision", "outcome", "count", "scope", "at",
+                "detail", "prev_hash", "hash"})
+            for value in receipt["detail"].values():
+                self.assertIsInstance(value, (bool, int))
+
+    def test_verify_detects_tamper_at_the_edited_index(self):
+        store = self.build_all_decisions()
+        receipts = store.consent_receipts()
+
+        def mutated(change):
+            chain = copy.deepcopy(receipts)
+            change(chain)
+            return verify_consent_receipts(chain)
+
+        cases = [
+            (lambda c: c[3].update(at=9999.0), 3, "hash_mismatch"),
+            (lambda c: c[8].update(scope="elsewhere"), 8, "hash_mismatch"),
+            (lambda c: c[4].update(count=3), 4, "count_mismatch"),
+            (lambda c: c[4].update(
+                count=3, detail={"tombstones_written": 3}),
+             4, "hash_mismatch"),
+            (lambda c: c[0].update(outcome="incognito_not_stored"),
+             0, "malformed_detail"),
+            (lambda c: c[0].update(decision="forget"), 0, "unknown_outcome"),
+            (lambda c: c[1].update(outcome="kept"), 1, "unknown_outcome"),
+            (lambda c: c[2].update(note="zqxvalue"), 2, "malformed_receipt"),
+            (lambda c: c[2].pop("scope"), 2, "malformed_receipt"),
+            (lambda c: c[0]["detail"].update(derived="zqxvalue"),
+             0, "malformed_detail"),
+            (lambda c: c[0].update(count=True), 0, "malformed_receipt"),
+            (lambda c: c.__setitem__(slice(1, 3), [c[2], c[1]]),
+             1, "index_mismatch"),
+            (lambda c: c.pop(5), 5, "index_mismatch"),
+            (lambda c: c.insert(5, copy.deepcopy(c[4])),
+             5, "index_mismatch"),
+        ]
+        for change, index, reason in cases:
+            with self.subTest(index=index, reason=reason):
+                result = mutated(change)
+                self.assertFalse(result["valid"])
+                self.assertEqual(result["first_bad_index"], index)
+                self.assertEqual(result["reason"], reason)
+                self.assertEqual(result["checked"], index)
+        self.assertEqual(verify_consent_receipts("not a chain")["reason"],
+                         "not_a_list")
+        # The stored chain is untouched by tampering with copies.
+        self.assertTrue(store.verify_consent_chain()["valid"])
+
+    def test_anchor_detects_truncation_that_chain_alone_cannot(self):
+        store = self.build_all_decisions()
+        receipts = store.consent_receipts()
+        truncated = receipts[:-2]
+        self.assertTrue(verify_consent_receipts(truncated)["valid"])
+        by_length = verify_consent_receipts(
+            truncated, expected_length=len(receipts))
+        self.assertFalse(by_length["valid"])
+        self.assertEqual(by_length["reason"], "length_mismatch")
+        by_head = verify_consent_receipts(
+            truncated, expected_head=receipts[-1]["hash"])
+        self.assertFalse(by_head["valid"])
+        self.assertEqual(by_head["reason"], "head_mismatch")
+        anchored = store.verify_consent_chain(
+            expected_head=receipts[-1]["hash"],
+            expected_length=len(receipts))
+        self.assertTrue(anchored["valid"])
+
+    def test_empty_store_summary_is_zero_filled(self):
+        summary = self.store.consent_receipt_summary()
+        self.assertEqual(summary["receipts"], 0)
+        self.assertTrue(all(v == 0 for v in summary["by_decision"].values()))
+        self.assertTrue(all(v == 0 for v in summary["by_outcome"].values()))
+        self.assertTrue(
+            all(v == 0 for v in summary["facts_affected"].values()))
+        self.assertEqual(summary["head_hash"], CONSENT_GENESIS_HASH)
+        self.assertTrue(summary["verified"])
+        self.assertEqual(self.store.verify_consent_chain()["checked"], 0)
+
+    def test_validation_errors_and_noop_release_append_nothing(self):
+        store = self.store
+        fact = store.remember("user", "prefers", "morning flights").fact_id
+        before = len(store.consent_receipts())
+        with self.assertRaises(DuplicateFact):
+            store.remember("user", "prefers", "morning flights")
+        with self.assertRaises(UnknownFact):
+            store.remember("user", "note", "derived",
+                           derived_from=("f99",))
+        with self.assertRaises(MemgateError):
+            store.remember("user", "note", "  ")
+        with self.assertRaises(MemgateError):
+            store.remember("user", "note", "late", expires_at=999.0)
+        with self.assertRaises(UnknownFact):
+            store.withhold("f99")
+        with self.assertRaises(MemgateError):
+            store.withhold(fact, until=999.0)
+        store.release(fact, scope="work")
+        store.release("f99")
+        self.assertEqual(len(store.consent_receipts()), before)
+
+    def test_lazy_expiry_receipts_once_and_verify_does_not_grow_chain(self):
+        store = self.store
+        store.remember("user", "session note", "gate code seven",
+                       expires_at=1010.0)
+        self.now[0] = 1010.0
+        # Verification checks the chain as written. It appends nothing.
+        self.assertEqual(store.verify_consent_chain()["checked"], 1)
+        summary = store.consent_receipt_summary()
+        self.assertEqual(summary["by_decision"]["expire"], 1)
+        self.assertEqual(summary["facts_affected"]["expire"], 1)
+        again = store.consent_receipt_summary()
+        self.assertEqual(again["receipts"], summary["receipts"])
+
+    def test_export_shape_unchanged_and_receipted_after(self):
+        store = self.store
+        store.remember("user", "prefers", "morning flights")
+        exported = store.export(scope="work")
+        self.assertEqual(set(exported), {"facts", "manifest"})
+        self.assertEqual(exported["manifest"],
+                         store.export_manifest(scope="work"))
+        outcomes = [r["outcome"] for r in store.consent_receipts()]
+        self.assertEqual(outcomes, ["stored", "exported",
+                                    "manifest_exported"])
+
+    def test_returned_receipts_are_copies(self):
+        store = self.build_all_decisions()
+        receipts = store.consent_receipts()
+        receipts[0]["count"] = 99
+        receipts[0]["detail"]["derived"] = True
+        self.assertTrue(store.verify_consent_chain()["valid"])
+        self.assertEqual(store.consent_receipts()[0]["count"], 1)
+
+    def test_chain_survives_save_and_load(self):
+        store = self.build_all_decisions()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "store.json"
+            store.save(path)
+            loaded = MemoryStore.load(path, clock=lambda: self.now[0])
+        self.assertEqual(loaded.consent_receipts(), store.consent_receipts())
+        self.assertTrue(loaded.verify_consent_chain()["valid"])
+        self.assertEqual(loaded.consent_receipt_summary()["receipts"], 16)
+
+    def test_tampered_saved_chain_is_rejected_on_load(self):
+        store = self.build_all_decisions()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "store.json"
+            store.save(path)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            for change in (
+                    lambda d: d["consent_receipts"][4].update(count=1),
+                    lambda d: d["consent_receipts"].pop(2),
+                    lambda d: d["consent_receipts"][0].update(
+                        detail={"retention_bounded": False,
+                                "derived": "zqxvalue"}),
+                    lambda d: d.update(consent_receipts="not a chain")):
+                tampered = copy.deepcopy(data)
+                change(tampered)
+                path.write_text(json.dumps(tampered), encoding="utf-8")
+                with self.assertRaises(MemgateError):
+                    MemoryStore.load(path, clock=lambda: self.now[0])
+
+    def test_old_file_without_chain_loads_and_starts_from_genesis(self):
+        store = self.store
+        store.remember("user", "prefers", "morning flights")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "store.json"
+            store.save(path)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            del data["consent_receipts"]
+            path.write_text(json.dumps(data), encoding="utf-8")
+            loaded = MemoryStore.load(path, clock=lambda: self.now[0])
+        self.assertEqual(loaded.consent_receipts(), [])
+        loaded.remember("user", "seat", "window seat")
+        receipts = loaded.consent_receipts()
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(receipts[0]["prev_hash"], CONSENT_GENESIS_HASH)
+        self.assertTrue(loaded.verify_consent_chain()["valid"])
+
+    def test_demo_prints_consent_summary(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(demo(), 0)
+        text = out.getvalue()
+        self.assertIn(
+            'consent receipts: 15 {"expire": 1, "export": 2, "forget": 1, '
+            '"remember": 9, "withhold": 2}', text)
+        self.assertIn("consent chain verified: True", text)
 
 
 class EvaluateTests(unittest.TestCase):

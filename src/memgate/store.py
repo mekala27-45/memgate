@@ -23,6 +23,17 @@ without receiving any restricted subject, predicate, value, tag, or fact
 id. Counts are still metadata. They reveal how much is being withheld, so
 an export recipient has to be trusted with quantities even though no
 restricted content crosses.
+
+Every policy decision also appends a consent receipt to a hash chain:
+remember, forget, withhold, expire, and export. A receipt carries the
+decision, a closed set of outcomes, a fact count, an optional scope label,
+a timestamp, numeric or boolean detail, and the hash of the receipt before
+it. It carries no subject, predicate, value, tag, or fact id, and the
+closed schema leaves no free text field where a value could hide. Editing,
+reordering, inserting, or deleting a receipt inside the presented chain
+breaks verification at that index. A hash chain alone cannot detect tail
+truncation or a wholesale rewrite with recomputed hashes, so verification
+accepts an anchored head hash and length recorded outside the store.
 """
 
 from __future__ import annotations
@@ -105,6 +116,140 @@ class Receipt:
     reason: str
 
 
+CONSENT_DECISIONS = ("remember", "forget", "withhold", "expire", "export")
+CONSENT_GENESIS_HASH = "0" * 64
+
+# Closed outcome and detail schema per decision. Detail values are only
+# booleans and counts, so no fact content can be carried in a receipt.
+_CONSENT_OUTCOMES: dict[str, dict[str, dict[str, type]]] = {
+    "remember": {
+        "stored": {"retention_bounded": bool, "derived": bool},
+        "incognito_not_stored": {},
+        "blocked_by_tombstone": {},
+    },
+    "forget": {"forgotten": {"tombstones_written": int}},
+    "withhold": {
+        "withheld": {"timed": bool, "dependents_affected": int},
+        "released": {"dependents_affected": int},
+    },
+    "expire": {"expired": {"roots": int}},
+    "export": {
+        "exported": {"visible": int, "withheld_in_scope": int,
+                     "manifest_only": bool},
+        "manifest_exported": {"visible": int, "withheld_in_scope": int,
+                              "manifest_only": bool},
+    },
+}
+_CONSENT_KEYS = {"index", "decision", "outcome", "count", "scope", "at",
+                 "detail", "prev_hash", "hash"}
+_HEX64 = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _consent_hash(receipt: dict) -> str:
+    payload = {key: receipt[key] for key in sorted(_CONSENT_KEYS - {"hash"})}
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=False)
+    return hashlib.sha256(
+        f"memgate-consent-receipt-v1\n{canonical}".encode()).hexdigest()
+
+
+def _consent_count_consistent(decision: str, outcome: str, count: int,
+                              detail: dict) -> bool:
+    if outcome == "stored":
+        return count == 1
+    if outcome in ("incognito_not_stored", "blocked_by_tombstone"):
+        return count == 0
+    if outcome == "manifest_exported":
+        return count == 0 and detail["manifest_only"] is True
+    if outcome == "forgotten":
+        return count >= 1 and detail["tombstones_written"] == count
+    if outcome in ("withheld", "released"):
+        return count >= 1 and detail["dependents_affected"] == count - 1
+    if outcome == "expired":
+        return count >= 1 and 1 <= detail["roots"] <= count
+    if outcome == "exported":
+        return count == detail["visible"] and detail["manifest_only"] is False
+    return False
+
+
+def verify_consent_receipts(receipts, expected_head: str | None = None,
+                            expected_length: int | None = None) -> dict:
+    """Verify a presented consent receipt chain.
+
+    Checks the closed schema, index sequence, previous hash linkage, and
+    every receipt hash. Returns valid, checked (receipts that passed),
+    first_bad_index, a value free reason code, and the presented head hash.
+    Pass expected_head and expected_length from an anchor recorded outside
+    the store to also detect tail truncation or a wholesale rewrite.
+    """
+    result = {"valid": False, "checked": 0, "first_bad_index": None,
+              "reason": None, "head_hash": CONSENT_GENESIS_HASH}
+    if not isinstance(receipts, list):
+        result["reason"] = "not_a_list"
+        return result
+    prev_hash = CONSENT_GENESIS_HASH
+    for position, receipt in enumerate(receipts):
+        def fail(reason: str) -> dict:
+            result.update(checked=position, first_bad_index=position,
+                          reason=reason)
+            return result
+
+        if not isinstance(receipt, dict) or set(receipt) != _CONSENT_KEYS:
+            return fail("malformed_receipt")
+        if receipt["decision"] not in _CONSENT_OUTCOMES:
+            return fail("unknown_decision")
+        outcomes = _CONSENT_OUTCOMES[receipt["decision"]]
+        if receipt["outcome"] not in outcomes:
+            return fail("unknown_outcome")
+        detail_schema = outcomes[receipt["outcome"]]
+        detail = receipt["detail"]
+        if not isinstance(detail, dict) or set(detail) != set(detail_schema):
+            return fail("malformed_detail")
+        for key, kind in detail_schema.items():
+            value = detail[key]
+            if kind is bool and not isinstance(value, bool):
+                return fail("malformed_detail")
+            if kind is int and (not isinstance(value, int)
+                                or isinstance(value, bool) or value < 0):
+                return fail("malformed_detail")
+        if (not isinstance(receipt["index"], int)
+                or isinstance(receipt["index"], bool)
+                or not isinstance(receipt["count"], int)
+                or isinstance(receipt["count"], bool)
+                or receipt["count"] < 0
+                or (receipt["scope"] is not None
+                    and not isinstance(receipt["scope"], str))
+                or not isinstance(receipt["at"], (int, float))
+                or isinstance(receipt["at"], bool)
+                or not math.isfinite(receipt["at"])
+                or not isinstance(receipt["prev_hash"], str)
+                or not _HEX64.match(receipt["prev_hash"])
+                or not isinstance(receipt["hash"], str)
+                or not _HEX64.match(receipt["hash"])):
+            return fail("malformed_receipt")
+        if not _consent_count_consistent(receipt["decision"],
+                                         receipt["outcome"],
+                                         receipt["count"], detail):
+            return fail("count_mismatch")
+        if receipt["index"] != position:
+            return fail("index_mismatch")
+        if receipt["prev_hash"] != prev_hash:
+            return fail("prev_hash_mismatch")
+        if not hmac.compare_digest(receipt["hash"], _consent_hash(receipt)):
+            return fail("hash_mismatch")
+        prev_hash = receipt["hash"]
+    result.update(checked=len(receipts), head_hash=prev_hash)
+    if expected_length is not None and expected_length != len(receipts):
+        result["reason"] = "length_mismatch"
+        return result
+    if expected_head is not None and not hmac.compare_digest(
+            expected_head, prev_hash):
+        result["reason"] = "head_mismatch"
+        return result
+    result["valid"] = True
+    return result
+
+
 @dataclass
 class Hold:
     """One entry per scope. The None key holds every scope.
@@ -178,6 +323,7 @@ class MemoryStore:
         self._tombstones: set[str] = set()
         self._index: dict[str, set[str]] = {}
         self._audit: list[dict] = []
+        self._consent_receipts: list[dict] = []
         self._seq = 0
         self._lock = threading.RLock()
 
@@ -190,6 +336,30 @@ class MemoryStore:
 
     def _log(self, event: str, count: int) -> None:
         self._audit.append({"event": event, "count": count, "at": self._clock()})
+
+    def _append_consent_receipt(self, decision: str, outcome: str, count: int,
+                                scope: str | None = None,
+                                detail: dict | None = None) -> None:
+        """Append one chained receipt. Caller holds the lock.
+
+        Count is facts affected: stored, removed, hidden including
+        dependents, expired, or exported. A decision that stores or exports
+        nothing (incognito, tombstone block, manifest only export) counts 0.
+        Validation errors append nothing. They are not policy decisions.
+        """
+        receipt = {
+            "index": len(self._consent_receipts),
+            "decision": decision,
+            "outcome": outcome,
+            "count": count,
+            "scope": scope,
+            "at": self._clock(),
+            "detail": dict(detail or {}),
+            "prev_hash": (self._consent_receipts[-1]["hash"]
+                          if self._consent_receipts else CONSENT_GENESIS_HASH),
+        }
+        receipt["hash"] = _consent_hash(receipt)
+        self._consent_receipts.append(receipt)
 
     def _index_add(self, fact: Fact) -> None:
         for tok in tokens(f"{fact.subject} {fact.predicate} {fact.value}"):
@@ -254,6 +424,8 @@ class MemoryStore:
             self._index_remove(fact)
             self._holds.pop(rid, None)
         self._log("expire", len(removed))
+        self._append_consent_receipt(
+            "expire", "expired", len(removed), detail={"roots": len(roots)})
         return len(removed)
 
     def expire_due(self) -> int:
@@ -296,8 +468,12 @@ class MemoryStore:
                 # no audit detail beyond the event count. The caller can use
                 # the value in the current turn and it ends there.
                 self._log("incognito", 1)
+                self._append_consent_receipt(
+                    "remember", "incognito_not_stored", 0)
                 return Receipt(stored=False, fact_id=None, reason="incognito")
             if self._tombstone_key(value) in self._tombstones:
+                self._append_consent_receipt(
+                    "remember", "blocked_by_tombstone", 0)
                 raise BlockedByTombstone("value matches a forgotten fact")
             for parent in derived_from:
                 if parent not in self._facts:
@@ -321,6 +497,10 @@ class MemoryStore:
             self._facts[fact.id] = fact
             self._index_add(fact)
             self._log("remember", 1)
+            self._append_consent_receipt(
+                "remember", "stored", 1,
+                detail={"retention_bounded": expires_at is not None,
+                        "derived": bool(derived_from)})
             return Receipt(stored=True, fact_id=fact.id, reason="stored")
 
     def forget(self, fact_id: str) -> int:
@@ -336,6 +516,9 @@ class MemoryStore:
                 self._holds.pop(rid, None)
                 self._tombstones.add(self._tombstone_key(fact.value))
             self._log("forget", len(removed))
+            self._append_consent_receipt(
+                "forget", "forgotten", len(removed),
+                detail={"tombstones_written": len(removed)})
             return len(removed)
 
     def withhold(
@@ -365,6 +548,11 @@ class MemoryStore:
             hold = self._holds.setdefault(fact_id, Hold())
             hold.entries[scope] = until
             self._log("withhold", 1)
+            affected = len(self._dependents({fact_id}))
+            self._append_consent_receipt(
+                "withhold", "withheld", affected, scope=scope,
+                detail={"timed": until is not None,
+                        "dependents_affected": affected - 1})
 
     def release(self, fact_id: str, scope: str | None = None) -> None:
         """Release one scope entry, or every entry when scope is None.
@@ -377,6 +565,7 @@ class MemoryStore:
             hold = self._holds.get(fact_id)
             if hold is None:
                 return
+            released = scope is None or scope in hold.entries
             if scope is None:
                 self._holds.pop(fact_id, None)
             else:
@@ -384,6 +573,11 @@ class MemoryStore:
                 if not hold.entries:
                     self._holds.pop(fact_id, None)
             self._log("release", 1)
+            if released:
+                affected = len(self._dependents({fact_id}))
+                self._append_consent_receipt(
+                    "withhold", "released", affected, scope=scope,
+                    detail={"dependents_affected": affected - 1})
 
     # -- gated reads ---------------------------------------------------------
 
@@ -569,10 +763,18 @@ class MemoryStore:
         """The manifest on its own, for an auditor who should not receive
         even the visible facts. Expired facts are purged first, so a fact
         that came due since the last operation is counted under
-        expired_total instead of stored."""
+        expired_total instead of stored. The export itself is receipted
+        after the manifest is built, so the manifest shape is unchanged."""
         with self._lock:
             self._purge_expired()
-            return self._manifest(scope, self._hidden_ids(scope))
+            manifest = self._manifest(scope, self._hidden_ids(scope))
+            counts = manifest["counts"]
+            self._append_consent_receipt(
+                "export", "manifest_exported", 0, scope=scope,
+                detail={"visible": counts["visible"],
+                        "withheld_in_scope": counts["withheld_in_scope"],
+                        "manifest_only": True})
+            return manifest
 
     def export(self, scope: str | None = None) -> dict:
         """Visible facts plus the value free manifest.
@@ -580,22 +782,86 @@ class MemoryStore:
         The facts list is unchanged from earlier versions, so existing
         readers keep working. Tombstone hashes, salt, and the audit log
         stay behind. Only their counts cross, inside the manifest.
-        Expired facts are purged before either part is built."""
+        Expired facts are purged before either part is built. The export
+        itself is receipted after the document is built, so the export
+        shape is unchanged and no receipt crosses inside it."""
         with self._lock:
             self._purge_expired()
             hidden = self._hidden_ids(scope)
             visible = [f for f in sorted(self._facts.values(),
                                          key=lambda f: f.seq)
                        if f.id not in hidden]
+            manifest = self._manifest(scope, hidden)
+            self._append_consent_receipt(
+                "export", "exported", len(visible), scope=scope,
+                detail={"visible": len(visible),
+                        "withheld_in_scope":
+                            manifest["counts"]["withheld_in_scope"],
+                        "manifest_only": False})
             return {
                 "facts": [fact.public() for fact in visible],
-                "manifest": self._manifest(scope, hidden),
+                "manifest": manifest,
             }
 
     def audit(self) -> list[dict]:
         with self._lock:
             self._purge_expired()
             return [dict(entry) for entry in self._audit]
+
+    # -- consent receipt chain ---------------------------------------------
+
+    def consent_receipts(self) -> list[dict]:
+        """Copies of every receipt, oldest first.
+
+        Due retention expiry is purged first, like every other operation,
+        so an expiry that came due since the last call is receipted before
+        the chain is handed out. Mutating a returned copy cannot reach the
+        stored chain.
+        """
+        with self._lock:
+            self._purge_expired()
+            return [{**receipt, "detail": dict(receipt["detail"])}
+                    for receipt in self._consent_receipts]
+
+    def verify_consent_chain(self, expected_head: str | None = None,
+                             expected_length: int | None = None) -> dict:
+        """Verify the stored chain as it stands.
+
+        Unlike the other accessors this does not purge due expiry first:
+        verification is about the chain already written, and an anchored
+        head or length must be compared against that chain, not one that
+        grew during the check.
+        """
+        with self._lock:
+            return verify_consent_receipts(
+                self._consent_receipts, expected_head=expected_head,
+                expected_length=expected_length)
+
+    def consent_receipt_summary(self) -> dict:
+        """Value free counts over the chain, zero filled for every
+        decision and outcome, plus the head hash to anchor outside the
+        store and the verification result for the chain as summarized."""
+        with self._lock:
+            self._purge_expired()
+            by_decision = {decision: 0 for decision in CONSENT_DECISIONS}
+            facts_affected = {decision: 0 for decision in CONSENT_DECISIONS}
+            by_outcome = {outcome: 0
+                          for outcomes in _CONSENT_OUTCOMES.values()
+                          for outcome in outcomes}
+            for receipt in self._consent_receipts:
+                by_decision[receipt["decision"]] += 1
+                facts_affected[receipt["decision"]] += receipt["count"]
+                by_outcome[receipt["outcome"]] += 1
+            verification = verify_consent_receipts(self._consent_receipts)
+            return {
+                "receipts": len(self._consent_receipts),
+                "by_decision": by_decision,
+                "by_outcome": by_outcome,
+                "facts_affected": facts_affected,
+                "head_hash": verification["head_hash"],
+                "verified": verification["valid"],
+                "first_bad_index": verification["first_bad_index"],
+            }
 
     # -- persistence ---------------------------------------------------------
 
@@ -620,6 +886,7 @@ class MemoryStore:
                 },
                 "tombstones": sorted(self._tombstones),
                 "audit": self._audit,
+                "consent_receipts": self._consent_receipts,
             }
             Path(path).write_text(json.dumps(data, indent=2), encoding="utf-8")
 
@@ -654,6 +921,19 @@ class MemoryStore:
         }
         store._tombstones = set(data["tombstones"])
         store._audit = list(data["audit"])
+        # Files saved before the receipt chain have no chain. That loads as
+        # an empty chain and new receipts start from genesis, so decisions
+        # made before the upgrade are simply not receipted. A present
+        # chain must verify in full: a malformed or tampered chain is
+        # rejected instead of trusted, because accepting it would let a
+        # hand edited file rewrite the consent history it claims to prove.
+        saved_receipts = data.get("consent_receipts", [])
+        if not verify_consent_receipts(saved_receipts)["valid"]:
+            raise MemgateError("saved consent receipt chain failed verification")
+        store._consent_receipts = [
+            {**receipt, "detail": dict(receipt["detail"])}
+            for receipt in saved_receipts
+        ]
         # A file saved before a bound came due still holds the value on
         # disk. Loading removes due facts and their dependents before the
         # store can serve anything, so a restart cannot resurrect them.

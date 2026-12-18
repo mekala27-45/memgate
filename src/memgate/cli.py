@@ -46,6 +46,10 @@ def demo() -> int:
     print("re ingestion after expiry:", "stored" if again.stored else "blocked")
     print("export manifest final counts:",
           json.dumps(store.export_manifest()["counts"], sort_keys=True))
+    summary = store.consent_receipt_summary()
+    print("consent receipts:", summary["receipts"],
+          json.dumps(summary["by_decision"], sort_keys=True))
+    print("consent chain verified:", store.verify_consent_chain()["valid"])
     print("audit:", json.dumps(store.audit()))
     return 0
 
