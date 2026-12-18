@@ -34,6 +34,12 @@ reordering, inserting, or deleting a receipt inside the presented chain
 breaks verification at that index. A hash chain alone cannot detect tail
 truncation or a wholesale rewrite with recomputed hashes, so verification
 accepts an anchored head hash and length recorded outside the store.
+
+Facts can also carry a scope attribution, set at remember time. A scope can
+have a fact count quota, a byte quota, or both. A write that would push its
+scope over either quota is rejected before anything is stored and the
+rejection is receipted. Attribution is accounting only: it does not change
+visibility, which stays governed by withhold scopes.
 """
 
 from __future__ import annotations
@@ -67,6 +73,55 @@ class DuplicateFact(MemgateError):
     """Raised when an identical fact already exists."""
 
 
+class QuotaExceeded(MemgateError):
+    """Raised when a write would push its scope over quota.
+
+    Carries the scope label and which limits the write would cross. The
+    message and attributes never carry fact content.
+    """
+
+    def __init__(self, scope: str | None, fact_quota_exceeded: bool,
+                 byte_quota_exceeded: bool):
+        super().__init__("scope quota exceeded")
+        self.scope = scope
+        self.fact_quota_exceeded = fact_quota_exceeded
+        self.byte_quota_exceeded = byte_quota_exceeded
+
+
+@dataclass(frozen=True)
+class ScopeQuota:
+    """Per scope limits. Either limit can be None for no limit of that kind.
+
+    A limit of zero is allowed and blocks every stored fact in the scope.
+    Byte usage is the UTF-8 length of subject, predicate, value, and tags
+    summed over the stored facts attributed to the scope.
+    """
+
+    max_facts: int | None = None
+    max_bytes: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.max_facts is None and self.max_bytes is None:
+            raise MemgateError("a scope quota needs a fact or byte limit")
+        for limit in (self.max_facts, self.max_bytes):
+            if limit is not None and (
+                not isinstance(limit, int) or isinstance(limit, bool)
+                or limit < 0
+            ):
+                raise MemgateError("quota limits must be integers of zero or more")
+
+
+def _validate_scope(scope: str | None) -> None:
+    if scope is not None and (not isinstance(scope, str) or not scope.strip()):
+        raise MemgateError("scope must be a non empty string or None")
+
+
+def _fact_bytes(subject: str, predicate: str, value: str,
+                tags: tuple[str, ...]) -> int:
+    return sum(len(part.encode("utf-8"))
+               for part in (subject, predicate, value, *tags))
+
+
 def normalize(text: str) -> str:
     """Canonical form used for matching and tombstones.
 
@@ -96,6 +151,11 @@ class Fact:
     derived_from: tuple[str, ...] = ()
     seq: int = 0
     expires_at: float | None = None
+    scope: str | None = None
+
+    @property
+    def size_bytes(self) -> int:
+        return _fact_bytes(self.subject, self.predicate, self.value, self.tags)
 
     def public(self) -> dict:
         return {
@@ -106,6 +166,7 @@ class Fact:
             "tags": list(self.tags),
             "derived_from": list(self.derived_from),
             "expires_at": self.expires_at,
+            "scope": self.scope,
         }
 
 
@@ -126,6 +187,8 @@ _CONSENT_OUTCOMES: dict[str, dict[str, dict[str, type]]] = {
         "stored": {"retention_bounded": bool, "derived": bool},
         "incognito_not_stored": {},
         "blocked_by_tombstone": {},
+        "blocked_by_quota": {"fact_quota_exceeded": bool,
+                             "byte_quota_exceeded": bool},
     },
     "forget": {"forgotten": {"tombstones_written": int}},
     "withhold": {
@@ -159,6 +222,9 @@ def _consent_count_consistent(decision: str, outcome: str, count: int,
         return count == 1
     if outcome in ("incognito_not_stored", "blocked_by_tombstone"):
         return count == 0
+    if outcome == "blocked_by_quota":
+        return count == 0 and (detail["fact_quota_exceeded"]
+                               or detail["byte_quota_exceeded"])
     if outcome == "manifest_exported":
         return count == 0 and detail["manifest_only"] is True
     if outcome == "forgotten":
@@ -306,6 +372,51 @@ def _load_hold_entries(raw) -> dict[str | None, float | None]:
     raise MemgateError("saved hold is malformed")
 
 
+def _coerce_quota(raw) -> ScopeQuota:
+    if isinstance(raw, ScopeQuota):
+        return raw
+    if isinstance(raw, dict) and set(raw) <= {"max_facts", "max_bytes"}:
+        return ScopeQuota(max_facts=raw.get("max_facts"),
+                          max_bytes=raw.get("max_bytes"))
+    raise MemgateError("scope quota is malformed")
+
+
+def _load_scope_quotas(raw) -> dict[str | None, ScopeQuota]:
+    """Read quotas from a saved file. A list of scope and limit entries,
+    because the unattributed scope is None and cannot be a JSON object key.
+    Anything malformed or duplicated is rejected instead of guessed at,
+    because a guessed quota can admit writes the file meant to block."""
+    if not isinstance(raw, list):
+        raise MemgateError("saved scope quotas are malformed")
+    quotas: dict[str | None, ScopeQuota] = {}
+    for item in raw:
+        if not isinstance(item, dict) or set(item) != {
+                "scope", "max_facts", "max_bytes"}:
+            raise MemgateError("saved scope quota entry is malformed")
+        _validate_scope(item["scope"])
+        if item["scope"] in quotas:
+            raise MemgateError("saved scope quota entry is duplicated")
+        quotas[item["scope"]] = ScopeQuota(max_facts=item["max_facts"],
+                                           max_bytes=item["max_bytes"])
+    return quotas
+
+
+def _load_quota_blocked(raw) -> dict[str | None, int]:
+    if not isinstance(raw, list):
+        raise MemgateError("saved quota blocked counts are malformed")
+    blocked: dict[str | None, int] = {}
+    for item in raw:
+        if not isinstance(item, dict) or set(item) != {"scope", "count"}:
+            raise MemgateError("saved quota blocked entry is malformed")
+        _validate_scope(item["scope"])
+        count = item["count"]
+        if (not isinstance(count, int) or isinstance(count, bool)
+                or count < 0 or item["scope"] in blocked):
+            raise MemgateError("saved quota blocked entry is malformed")
+        blocked[item["scope"]] = count
+    return blocked
+
+
 class MemoryStore:
     """In memory store with optional JSON persistence.
 
@@ -315,9 +426,15 @@ class MemoryStore:
     the file. Tombstones block writes. They are not proof of erasure.
     """
 
-    def __init__(self, clock=time.time, salt: str | None = None):
+    def __init__(self, clock=time.time, salt: str | None = None,
+                 scope_quotas: dict | None = None):
         self._clock = clock
         self._salt = salt or secrets.token_hex(16)
+        self._scope_quotas: dict[str | None, ScopeQuota] = {}
+        for scope, quota in (scope_quotas or {}).items():
+            _validate_scope(scope)
+            self._scope_quotas[scope] = _coerce_quota(quota)
+        self._quota_blocked: dict[str | None, int] = {}
         self._facts: dict[str, Fact] = {}
         self._holds: dict[str, Hold] = {}
         self._tombstones: set[str] = set()
@@ -437,6 +554,82 @@ class MemoryStore:
         with self._lock:
             return self._purge_expired()
 
+    # -- scope quotas --------------------------------------------------------
+
+    def set_scope_quota(self, scope: str | None,
+                        max_facts: int | None = None,
+                        max_bytes: int | None = None) -> ScopeQuota:
+        """Set or replace the quota for one scope. None is the unattributed
+        bucket. Lowering a quota below current usage evicts nothing: the
+        report shows the scope over quota and new writes stay blocked until
+        forget or retention expiry frees room."""
+        with self._lock:
+            self._purge_expired()
+            _validate_scope(scope)
+            quota = ScopeQuota(max_facts=max_facts, max_bytes=max_bytes)
+            self._scope_quotas[scope] = quota
+            return quota
+
+    def clear_scope_quota(self, scope: str | None) -> bool:
+        """Remove a scope quota. Returns whether one was set."""
+        with self._lock:
+            self._purge_expired()
+            _validate_scope(scope)
+            return self._scope_quotas.pop(scope, None) is not None
+
+    def scope_quota(self, scope: str | None) -> ScopeQuota | None:
+        with self._lock:
+            self._purge_expired()
+            _validate_scope(scope)
+            return self._scope_quotas.get(scope)
+
+    def _scope_usage(self, scope: str | None) -> tuple[int, int]:
+        """Stored fact count and bytes for a scope. Withheld facts count:
+        they still occupy the store. Caller holds the lock."""
+        facts = [f for f in self._facts.values() if f.scope == scope]
+        return len(facts), sum(f.size_bytes for f in facts)
+
+    def quota_report(self) -> dict:
+        """Usage against quota for every scope that has facts, a quota, or
+        a blocked write. Value free: scope labels, counts, and byte totals
+        only. Remaining room is None where that limit is unset, and never
+        negative; over_quota carries the excess case."""
+        with self._lock:
+            self._purge_expired()
+            scopes = ({f.scope for f in self._facts.values()}
+                      | set(self._scope_quotas) | set(self._quota_blocked))
+            entries = []
+            for scope in sorted(scopes, key=lambda sc: (sc is not None, sc or "")):
+                facts, used = self._scope_usage(scope)
+                quota = self._scope_quotas.get(scope)
+                max_facts = quota.max_facts if quota else None
+                max_bytes = quota.max_bytes if quota else None
+                entries.append({
+                    "scope": scope,
+                    "facts": facts,
+                    "bytes": used,
+                    "max_facts": max_facts,
+                    "max_bytes": max_bytes,
+                    "facts_remaining": (None if max_facts is None
+                                        else max(0, max_facts - facts)),
+                    "bytes_remaining": (None if max_bytes is None
+                                        else max(0, max_bytes - used)),
+                    "over_quota": ((max_facts is not None and facts > max_facts)
+                                   or (max_bytes is not None
+                                       and used > max_bytes)),
+                    "blocked_total": self._quota_blocked.get(scope, 0),
+                })
+            return {
+                "generated_at": self._clock(),
+                "scopes": entries,
+                "totals": {
+                    "facts": sum(e["facts"] for e in entries),
+                    "bytes": sum(e["bytes"] for e in entries),
+                    "scopes": len(entries),
+                    "blocked_total": sum(self._quota_blocked.values()),
+                },
+            }
+
     # -- writes ------------------------------------------------------------
 
     def remember(
@@ -448,11 +641,20 @@ class MemoryStore:
         derived_from: tuple[str, ...] = (),
         incognito: bool = False,
         expires_at: float | None = None,
+        scope: str | None = None,
     ) -> Receipt:
+        """Store a fact, attributed to scope for quota accounting.
+
+        Scope defaults to None, the unattributed bucket, and is never
+        inherited from derived_from parents. Attribution does not change
+        visibility. A write that would push the scope over its fact or byte
+        quota raises QuotaExceeded and stores nothing. Incognito facts are
+        never stored, so they never consume quota."""
         with self._lock:
             self._purge_expired()
             if not subject.strip() or not predicate.strip() or not value.strip():
                 raise MemgateError("subject, predicate, and value are required")
+            _validate_scope(scope)
             if expires_at is not None and (
                 not isinstance(expires_at, (int, float))
                 or isinstance(expires_at, bool)
@@ -469,11 +671,11 @@ class MemoryStore:
                 # the value in the current turn and it ends there.
                 self._log("incognito", 1)
                 self._append_consent_receipt(
-                    "remember", "incognito_not_stored", 0)
+                    "remember", "incognito_not_stored", 0, scope=scope)
                 return Receipt(stored=False, fact_id=None, reason="incognito")
             if self._tombstone_key(value) in self._tombstones:
                 self._append_consent_receipt(
-                    "remember", "blocked_by_tombstone", 0)
+                    "remember", "blocked_by_tombstone", 0, scope=scope)
                 raise BlockedByTombstone("value matches a forgotten fact")
             for parent in derived_from:
                 if parent not in self._facts:
@@ -483,6 +685,26 @@ class MemoryStore:
                 if (normalize(fact.subject), normalize(fact.predicate),
                         normalize(fact.value)) == key:
                     raise DuplicateFact("identical fact already stored")
+            quota = self._scope_quotas.get(scope)
+            if quota is not None:
+                facts_now, bytes_now = self._scope_usage(scope)
+                new_bytes = _fact_bytes(subject, predicate, value, tuple(tags))
+                fact_over = (quota.max_facts is not None
+                             and facts_now + 1 > quota.max_facts)
+                byte_over = (quota.max_bytes is not None
+                             and bytes_now + new_bytes > quota.max_bytes)
+                if fact_over or byte_over:
+                    # Rejected before anything is stored or indexed, and
+                    # the sequence does not advance. The receipt records
+                    # which limits the write would cross, with no content.
+                    self._quota_blocked[scope] = (
+                        self._quota_blocked.get(scope, 0) + 1)
+                    self._log("quota_blocked", 1)
+                    self._append_consent_receipt(
+                        "remember", "blocked_by_quota", 0, scope=scope,
+                        detail={"fact_quota_exceeded": fact_over,
+                                "byte_quota_exceeded": byte_over})
+                    raise QuotaExceeded(scope, fact_over, byte_over)
             self._seq += 1
             fact = Fact(
                 id=f"f{self._seq}",
@@ -493,12 +715,13 @@ class MemoryStore:
                 derived_from=tuple(derived_from),
                 seq=self._seq,
                 expires_at=float(expires_at) if expires_at is not None else None,
+                scope=scope,
             )
             self._facts[fact.id] = fact
             self._index_add(fact)
             self._log("remember", 1)
             self._append_consent_receipt(
-                "remember", "stored", 1,
+                "remember", "stored", 1, scope=scope,
                 detail={"retention_bounded": expires_at is not None,
                         "derived": bool(derived_from)})
             return Receipt(stored=True, fact_id=fact.id, reason="stored")
@@ -887,6 +1110,19 @@ class MemoryStore:
                 "tombstones": sorted(self._tombstones),
                 "audit": self._audit,
                 "consent_receipts": self._consent_receipts,
+                "scope_quotas": [
+                    {"scope": scope, "max_facts": quota.max_facts,
+                     "max_bytes": quota.max_bytes}
+                    for scope, quota in sorted(
+                        self._scope_quotas.items(),
+                        key=lambda item: (item[0] is not None, item[0] or ""))
+                ],
+                "quota_blocked": [
+                    {"scope": scope, "count": count}
+                    for scope, count in sorted(
+                        self._quota_blocked.items(),
+                        key=lambda item: (item[0] is not None, item[0] or ""))
+                ],
             }
             Path(path).write_text(json.dumps(data, indent=2), encoding="utf-8")
 
@@ -907,11 +1143,17 @@ class MemoryStore:
                 or not math.isfinite(expires_at)
             ):
                 raise MemgateError("saved fact expiry is malformed")
+            # Files saved before scope attribution have no scope. That is
+            # the unattributed bucket, which is where those facts counted.
+            # A present but malformed scope is rejected instead of guessed.
+            fact_scope = raw.get("scope")
+            _validate_scope(fact_scope)
             fact = Fact(
                 id=raw["id"], subject=raw["subject"], predicate=raw["predicate"],
                 value=raw["value"], tags=tuple(raw["tags"]),
                 derived_from=tuple(raw["derived_from"]), seq=raw["seq"],
                 expires_at=float(expires_at) if expires_at is not None else None,
+                scope=fact_scope,
             )
             store._facts[fact.id] = fact
             store._index_add(fact)
@@ -934,6 +1176,13 @@ class MemoryStore:
             {**receipt, "detail": dict(receipt["detail"])}
             for receipt in saved_receipts
         ]
+        # Files saved before quotas have neither field. That loads as no
+        # quotas and no blocked writes. A present field must be well formed:
+        # a guessed quota could admit writes the file meant to block. A
+        # store already over a saved quota loads as it stands and the
+        # report shows it; nothing is evicted on load.
+        store._scope_quotas = _load_scope_quotas(data.get("scope_quotas", []))
+        store._quota_blocked = _load_quota_blocked(data.get("quota_blocked", []))
         # A file saved before a bound came due still holds the value on
         # disk. Loading removes due facts and their dependents before the
         # store can serve anything, so a restart cannot resurrect them.

@@ -5,7 +5,7 @@ import json
 import sys
 
 from .evaluate import evaluate, format_report
-from .store import BlockedByTombstone, MemoryStore
+from .store import BlockedByTombstone, MemoryStore, QuotaExceeded
 
 
 def demo() -> int:
@@ -50,6 +50,16 @@ def demo() -> int:
     print("consent receipts:", summary["receipts"],
           json.dumps(summary["by_decision"], sort_keys=True))
     print("consent chain verified:", store.verify_consent_chain()["valid"])
+    quota_store = MemoryStore(salt="demo", clock=lambda: now[0])
+    quota_store.set_scope_quota("work", max_facts=1, max_bytes=64)
+    quota_store.remember("user", "note", "alpha", scope="work")
+    try:
+        quota_store.remember("user", "note", "beta", scope="work")
+        print("quota write: allowed")
+    except QuotaExceeded:
+        print("quota write: blocked by scope quota")
+    print("quota report:", json.dumps(
+        quota_store.quota_report()["scopes"], sort_keys=True))
     print("audit:", json.dumps(store.audit()))
     return 0
 
