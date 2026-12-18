@@ -27,7 +27,7 @@ No subject, predicate, value, tag, fact id, tombstone hash, or salt appears in t
 
 The manifest answers what is withheld right now. The consent receipt chain answers what decisions were made, in order, and whether that record was edited after the fact. Every policy decision appends one hash chained receipt:
 
-- **remember**: `stored`, `incognito_not_stored`, or `blocked_by_tombstone` when a tombstone refuses re ingestion. A stored receipt notes whether the fact is retention bounded and whether it is derived.
+- **remember**: `stored`, `incognito_not_stored`, `blocked_by_tombstone` when a tombstone refuses re ingestion, or `blocked_by_quota` when the scope quota refuses the write. A stored receipt notes whether the fact is retention bounded and whether it is derived. Remember receipts carry the attribution scope label.
 - **forget**: `forgotten`, with the removed count including dependents and the tombstones written.
 - **withhold**: `withheld` or `released`, with the scope, whether the hold is timed, and how many dependents the hold covers.
 - **expire**: `expired`, one receipt per retention sweep, with the removed count and how many due roots started it. A lazy purge on any operation receipts the same way, once.
@@ -40,6 +40,27 @@ No subject, predicate, value, tag, or fact id appears in a receipt. The outcome 
 `consent_receipts()` returns copies, oldest first. `consent_receipt_summary()` returns zero filled counts by decision and by outcome, facts affected by decision, the head hash, and the verification result. `verify_consent_chain()` checks the closed schema, the index sequence, previous hash linkage, and every receipt hash, and reports the first bad index with a value free reason code. Editing a count, outcome, scope, timestamp, or detail, reordering receipts, or inserting or deleting one inside the chain fails verification at that index. `verify_consent_receipts(receipts)` runs the same check on a presented copy, so an auditor can verify a chain without holding the store.
 
 A hash chain alone cannot detect tail truncation or a wholesale rewrite with recomputed hashes. Both verifiers accept `expected_head` and `expected_length` from an anchor recorded outside the store, and the summary head hash is the value to anchor. The chain persists in the store file. A saved chain that fails verification is rejected on load instead of trusted. A file saved before the chain existed loads with an empty chain, and new receipts start from genesis, so earlier decisions are simply not receipted.
+
+## Scope quotas
+
+A fact can carry a scope attribution, set with `remember(..., scope="work")`. The default is `None`, the unattributed bucket. Attribution is never inherited from `derived_from` parents, and it is accounting only: it does not change visibility, which stays governed by withhold scopes. A work attributed fact is still readable in the home scope unless a hold hides it there.
+
+Each scope can have a fact count quota, a byte quota, or both, set in the constructor or at any time:
+
+```python
+store = MemoryStore(scope_quotas={"work": {"max_facts": 500, "max_bytes": 1_000_000}})
+store.set_scope_quota("home", max_facts=100)
+store.set_scope_quota(None, max_bytes=10_000)   # the unattributed bucket
+store.clear_scope_quota("home")
+```
+
+Byte usage is the UTF-8 length of subject, predicate, value, and tags summed over the stored facts attributed to the scope. It is a content size, not a serialized file size, so it stays stable across storage format changes. Withheld facts count, because they still occupy the store. Forgotten and expired facts stop counting as soon as they are removed, so both controls free room. A limit of zero blocks every stored fact in the scope. An exact fit is allowed.
+
+A write that would push its scope over either limit raises `QuotaExceeded` before anything is stored or indexed. The exception carries the scope label and `fact_quota_exceeded` and `byte_quota_exceeded` flags, and never any fact content. The rejection appends a `blocked_by_quota` consent receipt with the same flags and count 0, so quota refusals sit in the same verifiable history as every other policy decision. Incognito facts are never stored, so they never consume or trip a quota. A duplicate or tombstone blocked write is refused on that ground first and does not count as a quota block.
+
+`quota_report()` returns one entry per scope that has facts, a quota, or a blocked write, sorted with the unattributed bucket first: stored facts, stored bytes, both limits, remaining room for each limit (`None` where that limit is unset, never negative), an `over_quota` flag, and the lifetime blocked count for the scope, plus totals. The report is value free apart from scope labels, same rule as the manifest. Lowering a quota below current usage evicts nothing. The report shows the scope over quota and new writes stay blocked until forget or retention expiry frees room.
+
+Quotas, attribution, and blocked counts persist in the store file. A file saved before quotas loads with no quotas and every fact unattributed. A present but malformed quota entry is rejected on load instead of guessed at, because a guessed quota could admit writes the file meant to block. A store already over a saved quota loads as it stands, with nothing evicted.
 
 ## Quick start
 
@@ -71,6 +92,8 @@ re ingestion after expiry: stored
 export manifest final counts: {"expired_total": 2, "forgotten_total": 2, "incognito_total": 1, "retention_bounded": 0, "stored": 3, "tombstones": 2, "visible": 3, "visible_with_hold_in_other_scope": 0, "withheld_derived": 0, "withheld_direct": 0, "withheld_in_scope": 0}
 consent receipts: 15 {"expire": 1, "export": 2, "forget": 1, "remember": 9, "withhold": 2}
 consent chain verified: True
+quota write: blocked by scope quota
+quota report: [{"blocked_total": 1, "bytes": 13, "bytes_remaining": 51, "facts": 1, "facts_remaining": 0, "max_bytes": 64, "max_facts": 1, "over_quota": false, "scope": "work"}]
 ```
 
 ## Evaluation
@@ -107,6 +130,9 @@ store.remember("user", "session note", "gate code seven", expires_at=1893456000.
 store.expire_due()                     # retention sweep, also runs on every operation
 store.export(scope="work")             # visible facts plus value free manifest
 store.export_manifest(scope="work")    # manifest alone, no fact content at all
+store.set_scope_quota("work", max_facts=500, max_bytes=1_000_000)
+store.remember("user", "note", "alpha", scope="work")  # quota attribution
+store.quota_report()                   # per scope usage, limits, blocked totals
 store.consent_receipts()               # hash chained decision receipts, no values
 store.consent_receipt_summary()        # counts by decision and outcome, head hash
 store.verify_consent_chain()           # schema, linkage, and hash check
@@ -124,13 +150,14 @@ The audit log records event type and count only. No values, no subjects. Error m
 - Withhold is a visibility rule inside this store. It is not encryption and not access control against someone who can read the store file.
 - The export manifest is value free, not information free. Counts, lineage depths, hold scopes, and expiry buckets reveal how much restricted material exists and when controls lapse. Treat an export as metadata disclosure and share it only where quantities are safe to reveal.
 - The consent receipt chain proves the presented history was not edited, reordered, or cut in the middle. It does not prove the tail is complete or that a wholesale rewrite did not happen. Anchor the summary head hash and receipt count outside the store and pass them to the verifier for that. Receipt timestamps come from the store clock, so they are only as trustworthy as that clock. Receipt counts and scope labels are metadata, same as the manifest.
+- Scope quotas bound stored content per attribution scope. They are not a rate limit, not a file size cap, and not access control: a caller who can write under another scope label is bounded only by that label quota. Byte usage counts subject, predicate, value, and tags, not index or file overhead.
 - Search is token overlap. There is no embedding index yet, so there is no vector copy to purge. Adding one means the index purge path has to cover it, and the tests here are written to catch a channel that forgets to.
 
 ## Layout
 
-- `src/memgate/store.py` — the store, controls, gated reads, export manifest, consent receipt chain, persistence
+- `src/memgate/store.py` — the store, controls, gated reads, export manifest, consent receipt chain, scope quotas, persistence
 - `src/memgate/evaluate.py` — three store control versus utility evaluation
 - `src/memgate/cli.py` — demo and evaluate commands
-- `tests/test_memgate.py` — 69 tests, including saved byte scans after incognito, forget, and retention expiry, per scope hold expiry and release cases, load time purge of a file saved before a retention bound, manifest reconciliation, value free scans, scope relativity, consent chain tamper, reorder, deletion, and truncation cases, and save and load round trips
+- `tests/test_memgate.py` — 86 tests, including saved byte scans after incognito, forget, and retention expiry, per scope hold expiry and release cases, load time purge of a file saved before a retention bound, manifest reconciliation, value free scans, scope relativity, consent chain tamper, reorder, deletion, and truncation cases, scope quota fact and byte enforcement, rejection receipts, quota reports, and save and load round trips
 
 See ARCHITECTURE.md for the design and SECURITY.md for the threat model.

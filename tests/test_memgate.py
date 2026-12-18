@@ -16,6 +16,8 @@ from memgate import (  # noqa: E402
     DuplicateFact,
     MemgateError,
     MemoryStore,
+    QuotaExceeded,
+    ScopeQuota,
     UnknownFact,
     normalize,
     verify_consent_receipts,
@@ -723,7 +725,7 @@ class ConsentReceiptTests(unittest.TestCase):
             "export": 2})
         self.assertEqual(summary["by_outcome"], {
             "stored": 7, "incognito_not_stored": 1,
-            "blocked_by_tombstone": 1, "forgotten": 1, "withheld": 2,
+            "blocked_by_quota": 0, "blocked_by_tombstone": 1, "forgotten": 1, "withheld": 2,
             "released": 1, "expired": 1, "exported": 1,
             "manifest_exported": 1})
         self.assertEqual(summary["facts_affected"], {
@@ -961,6 +963,269 @@ class ConsentReceiptTests(unittest.TestCase):
             'consent receipts: 15 {"expire": 1, "export": 2, "forget": 1, '
             '"remember": 9, "withhold": 2}', text)
         self.assertIn("consent chain verified: True", text)
+
+
+
+class ScopeQuotaTests(unittest.TestCase):
+    def setUp(self):
+        self.now = [1000.0]
+        self.store = MemoryStore(salt="t", clock=lambda: self.now[0])
+
+    def entry(self, report, scope):
+        return next(e for e in report["scopes"] if e["scope"] == scope)
+
+    def test_scope_attribution_on_every_read_path(self):
+        store = self.store
+        work = store.remember("user", "note", "alpha", scope="work").fact_id
+        plain = store.remember("user", "note", "beta").fact_id
+        self.assertEqual(store.get(work)["scope"], "work")
+        self.assertIsNone(store.get(plain)["scope"])
+        self.assertEqual([f["scope"] for f in store.list_facts()],
+                         ["work", None])
+        self.assertEqual(store.search("alpha")[0]["scope"], "work")
+        self.assertEqual(store.export()["facts"][0]["scope"], "work")
+        # Attribution is accounting only. It hides nothing by itself.
+        self.assertEqual(store.count(scope="home"), 2)
+
+    def test_fact_quota_exact_fit_then_rejection(self):
+        store = self.store
+        store.set_scope_quota("work", max_facts=2)
+        store.remember("user", "note", "alpha", scope="work")
+        store.remember("user", "note", "beta", scope="work")
+        with self.assertRaises(QuotaExceeded) as caught:
+            store.remember("user", "note", "gamma", scope="work")
+        self.assertEqual(caught.exception.scope, "work")
+        self.assertTrue(caught.exception.fact_quota_exceeded)
+        self.assertFalse(caught.exception.byte_quota_exceeded)
+        self.assertNotIn("gamma", str(caught.exception))
+        # Nothing stored or indexed, and other buckets are unaffected.
+        self.assertEqual(store.count(), 2)
+        self.assertEqual(store.search("gamma"), [])
+        store.remember("user", "note", "gamma", scope="home")
+        store.remember("user", "note", "delta")
+        self.assertEqual(store.count(), 4)
+
+    def test_byte_quota_counts_utf8_and_tags_exact_fit(self):
+        store = self.store
+        # user(4) + note(4) + cafe with accent(5 bytes) + tag x(1) = 14.
+        store.set_scope_quota("work", max_bytes=14)
+        store.remember("user", "note", "caf\u00e9", tags=("x",), scope="work")
+        entry = self.entry(store.quota_report(), "work")
+        self.assertEqual((entry["bytes"], entry["bytes_remaining"]), (14, 0))
+        with self.assertRaises(QuotaExceeded) as caught:
+            store.remember("u", "n", "v", scope="work")
+        self.assertTrue(caught.exception.byte_quota_exceeded)
+        self.assertFalse(caught.exception.fact_quota_exceeded)
+
+    def test_both_limits_crossed_in_one_rejection(self):
+        store = self.store
+        store.set_scope_quota("work", max_facts=1, max_bytes=13)
+        store.remember("user", "note", "alpha", scope="work")
+        with self.assertRaises(QuotaExceeded) as caught:
+            store.remember("user", "note", "beta", scope="work")
+        self.assertTrue(caught.exception.fact_quota_exceeded)
+        self.assertTrue(caught.exception.byte_quota_exceeded)
+
+    def test_zero_quota_blocks_first_fact_and_unattributed_bucket(self):
+        store = self.store
+        store.set_scope_quota(None, max_facts=0)
+        with self.assertRaises(QuotaExceeded):
+            store.remember("user", "note", "alpha")
+        store.remember("user", "note", "alpha", scope="work")
+        self.assertEqual(store.count(), 1)
+
+    def test_rejection_receipt_is_value_free_and_chain_verifies(self):
+        store = self.store
+        store.set_scope_quota("work", max_facts=1)
+        store.remember("user", "note", "alpha", scope="work")
+        with self.assertRaises(QuotaExceeded):
+            store.remember("user", "note", "zqxblockedvalue", scope="work")
+        receipts = store.consent_receipts()
+        self.assertEqual([r["outcome"] for r in receipts],
+                         ["stored", "blocked_by_quota"])
+        blocked = receipts[1]
+        self.assertEqual((blocked["count"], blocked["scope"]), (0, "work"))
+        self.assertEqual(blocked["detail"], {"fact_quota_exceeded": True,
+                                             "byte_quota_exceeded": False})
+        self.assertNotIn("zqxblockedvalue", json.dumps(receipts))
+        self.assertNotIn("zqxblockedvalue", json.dumps(store.audit()))
+        self.assertTrue(store.verify_consent_chain()["valid"])
+        summary = store.consent_receipt_summary()
+        self.assertEqual(summary["by_outcome"]["blocked_by_quota"], 1)
+        # A forged blocked receipt with no limit crossed fails verification.
+        forged = copy.deepcopy(receipts)
+        forged[1]["detail"]["fact_quota_exceeded"] = False
+        result = verify_consent_receipts(forged)
+        self.assertEqual((result["valid"], result["first_bad_index"]),
+                         (False, 1))
+
+    def test_incognito_never_consumes_or_trips_quota(self):
+        store = self.store
+        store.set_scope_quota("work", max_facts=0)
+        receipt = store.remember("user", "note", "alpha", scope="work",
+                                 incognito=True)
+        self.assertFalse(receipt.stored)
+        report = store.quota_report()
+        self.assertEqual(self.entry(report, "work")["blocked_total"], 0)
+        self.assertEqual(store.consent_receipts()[0]["outcome"],
+                         "incognito_not_stored")
+
+    def test_duplicate_and_tombstone_precede_quota(self):
+        store = self.store
+        store.set_scope_quota("work", max_facts=1)
+        first = store.remember("user", "note", "alpha", scope="work").fact_id
+        with self.assertRaises(DuplicateFact):
+            store.remember("user", "note", "alpha", scope="work")
+        store.forget(first)
+        store.remember("user", "note", "beta", scope="work")
+        with self.assertRaises(BlockedByTombstone):
+            store.remember("user", "note", "ALPHA", scope="work")
+        self.assertEqual(self.entry(store.quota_report(), "work")
+                         ["blocked_total"], 0)
+
+    def test_forget_and_expiry_free_quota_withheld_still_counts(self):
+        store = self.store
+        store.set_scope_quota("work", max_facts=1)
+        held = store.remember("user", "note", "alpha", scope="work",
+                              expires_at=1010.0).fact_id
+        store.withhold(held)
+        with self.assertRaises(QuotaExceeded):
+            store.remember("user", "note", "beta", scope="work")
+        self.now[0] = 1010.0
+        store.remember("user", "note", "beta", scope="work")
+        with self.assertRaises(QuotaExceeded):
+            store.remember("user", "note", "gamma", scope="work")
+        beta = store.search("beta")[0]["id"]
+        store.forget(beta)
+        store.remember("user", "note", "gamma", scope="work")
+        self.assertEqual(store.count(), 1)
+
+    def test_derived_fact_does_not_inherit_scope(self):
+        store = self.store
+        store.set_scope_quota("work", max_facts=1)
+        parent = store.remember("user", "note", "alpha",
+                                scope="work").fact_id
+        child = store.remember("user", "summary", "derived",
+                               derived_from=(parent,)).fact_id
+        self.assertIsNone(store.get(child)["scope"])
+
+    def test_quota_report_covers_empty_and_unlimited_scopes(self):
+        store = self.store
+        store.set_scope_quota("empty", max_facts=3, max_bytes=100)
+        store.remember("user", "note", "alpha", scope="free")
+        store.remember("user", "note", "beta")
+        report = store.quota_report()
+        self.assertEqual(report["generated_at"], 1000.0)
+        self.assertEqual([e["scope"] for e in report["scopes"]],
+                         [None, "empty", "free"])
+        empty = self.entry(report, "empty")
+        self.assertEqual((empty["facts"], empty["facts_remaining"],
+                          empty["bytes_remaining"], empty["over_quota"]),
+                         (0, 3, 100, False))
+        free = self.entry(report, "free")
+        self.assertEqual((free["max_facts"], free["facts_remaining"],
+                          free["bytes"]), (None, None, 13))
+        self.assertEqual(report["totals"], {"facts": 2, "bytes": 25,
+                                            "scopes": 3, "blocked_total": 0})
+
+    def test_lowering_quota_evicts_nothing_and_blocks_until_room(self):
+        store = self.store
+        store.remember("user", "note", "alpha", scope="work")
+        second = store.remember("user", "note", "beta", scope="work").fact_id
+        store.set_scope_quota("work", max_facts=1)
+        entry = self.entry(store.quota_report(), "work")
+        self.assertTrue(entry["over_quota"])
+        self.assertEqual(entry["facts_remaining"], 0)
+        self.assertEqual(store.count(), 2)
+        with self.assertRaises(QuotaExceeded):
+            store.remember("user", "note", "gamma", scope="work")
+        store.forget(second)
+        with self.assertRaises(QuotaExceeded):
+            store.remember("user", "note", "gamma", scope="work")
+        self.assertTrue(store.clear_scope_quota("work"))
+        self.assertFalse(store.clear_scope_quota("work"))
+        store.remember("user", "note", "gamma", scope="work")
+
+    def test_quota_validation_and_constructor_forms(self):
+        store = MemoryStore(salt="t", scope_quotas={
+            "work": {"max_facts": 2}, None: ScopeQuota(max_bytes=10)})
+        self.assertEqual(store.scope_quota("work"), ScopeQuota(max_facts=2))
+        self.assertIsNone(store.scope_quota("home"))
+        for bad in (lambda: store.set_scope_quota("work"),
+                    lambda: store.set_scope_quota("work", max_facts=-1),
+                    lambda: store.set_scope_quota("work", max_bytes=True),
+                    lambda: store.set_scope_quota("work", max_facts=1.5),
+                    lambda: store.set_scope_quota(" ", max_facts=1),
+                    lambda: store.remember("user", "note", "x", scope=""),
+                    lambda: MemoryStore(scope_quotas={"work": {"max": 1}})):
+            with self.assertRaises(MemgateError):
+                bad()
+
+    def test_quotas_attribution_and_blocked_survive_save_and_load(self):
+        store = self.store
+        store.set_scope_quota("work", max_facts=1, max_bytes=64)
+        store.set_scope_quota(None, max_bytes=1000)
+        store.remember("user", "note", "alpha", scope="work")
+        with self.assertRaises(QuotaExceeded):
+            store.remember("user", "note", "beta", scope="work")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "store.json"
+            store.save(path)
+            loaded = MemoryStore.load(path, clock=lambda: self.now[0])
+        self.assertEqual(loaded.list_facts()[0]["scope"], "work")
+        self.assertEqual(loaded.scope_quota("work"),
+                         ScopeQuota(max_facts=1, max_bytes=64))
+        self.assertEqual(loaded.quota_report()["totals"]["blocked_total"], 1)
+        with self.assertRaises(QuotaExceeded):
+            loaded.remember("user", "note", "beta", scope="work")
+        self.assertTrue(loaded.verify_consent_chain()["valid"])
+
+    def test_old_file_without_quota_fields_loads_unattributed(self):
+        store = self.store
+        store.remember("user", "note", "alpha")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "store.json"
+            store.save(path)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            del data["scope_quotas"], data["quota_blocked"]
+            for fact in data["facts"]:
+                del fact["scope"]
+            path.write_text(json.dumps(data), encoding="utf-8")
+            loaded = MemoryStore.load(path, clock=lambda: self.now[0])
+        self.assertIsNone(loaded.list_facts()[0]["scope"])
+        self.assertEqual(loaded.quota_report()["totals"]["blocked_total"], 0)
+        loaded.remember("user", "note", "beta")
+
+    def test_malformed_saved_quota_is_rejected_on_load(self):
+        store = self.store
+        store.set_scope_quota("work", max_facts=1)
+        store.remember("user", "note", "alpha", scope="work")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "store.json"
+            store.save(path)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            for change in (
+                    lambda d: d.update(scope_quotas="not a list"),
+                    lambda d: d["scope_quotas"][0].update(max_facts=-1),
+                    lambda d: d["scope_quotas"].append(
+                        dict(d["scope_quotas"][0])),
+                    lambda d: d.update(quota_blocked=[
+                        {"scope": "work", "count": -1}]),
+                    lambda d: d["facts"][0].update(scope=7)):
+                tampered = copy.deepcopy(data)
+                change(tampered)
+                path.write_text(json.dumps(tampered), encoding="utf-8")
+                with self.assertRaises(MemgateError):
+                    MemoryStore.load(path, clock=lambda: self.now[0])
+
+    def test_demo_prints_quota_block_and_report(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(demo(), 0)
+        text = out.getvalue()
+        self.assertIn("quota write: blocked by scope quota", text)
+        self.assertIn('"blocked_total": 1', text)
+        self.assertIn('"scope": "work"', text)
 
 
 class EvaluateTests(unittest.TestCase):
