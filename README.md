@@ -62,6 +62,34 @@ A write that would push its scope over either limit raises `QuotaExceeded` befor
 
 Quotas, attribution, and blocked counts persist in the store file. A file saved before quotas loads with no quotas and every fact unattributed. A present but malformed quota entry is rejected on load instead of guessed at, because a guessed quota could admit writes the file meant to block. A store already over a saved quota loads as it stands, with nothing evicted.
 
+## Recall audit
+
+The controls decide what may be recalled. `audit_store` checks a live
+store from the outside, through public read paths only, and
+`audit_records` checks plain record dicts such as an export facts list.
+The audit flags expired records still in the recallable set, withheld
+or forgotten values surfacing in records, search results, or the export
+document, duplicate normalized facts, the same normalized value under
+different contexts, and records missing provenance fields. Matching
+uses the same normalization as the store, so recased and punctuated
+variants count.
+
+```python
+from memgate import audit_store
+
+report = audit_store(
+    store, scope="work",
+    withheld_values=["band seven"],
+    forgotten_values=["Northwind Traders"],
+)
+report.score, report.grade, report.counts_by_severity()
+```
+
+Findings sort by severity and carry a score from 0 to 100. A report is
+value free: findings name record ids and a short fingerprint of the
+normalized value involved, never a subject, predicate, value, or tag,
+so the report can travel where the restricted content cannot.
+
 ## Quick start
 
 No dependencies. Python 3.11 or newer.
