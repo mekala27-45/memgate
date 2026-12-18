@@ -23,6 +23,24 @@ Every fact records `derived_from` lineage. That lineage is what makes forget and
 
 No subject, predicate, value, tag, fact id, tombstone hash, or salt appears in the manifest. Hold scope names do appear, because which scope a hold applies to is the audit question, so a scope name should stay a plain label. Counts are still metadata: they reveal how much is being withheld and when holds and retention bounds come due. An export recipient has to be trusted with quantities even though no restricted content crosses.
 
+## Consent receipt chain
+
+The manifest answers what is withheld right now. The consent receipt chain answers what decisions were made, in order, and whether that record was edited after the fact. Every policy decision appends one hash chained receipt:
+
+- **remember**: `stored`, `incognito_not_stored`, or `blocked_by_tombstone` when a tombstone refuses re ingestion. A stored receipt notes whether the fact is retention bounded and whether it is derived.
+- **forget**: `forgotten`, with the removed count including dependents and the tombstones written.
+- **withhold**: `withheld` or `released`, with the scope, whether the hold is timed, and how many dependents the hold covers.
+- **expire**: `expired`, one receipt per retention sweep, with the removed count and how many due roots started it. A lazy purge on any operation receipts the same way, once.
+- **export**: `exported` or `manifest_exported`, with the scope and the visible and withheld counts. The receipt is appended after the export document is built, so the export shape is unchanged and no receipt crosses inside it.
+
+A receipt carries an index, the decision, the outcome, a fact count, an optional scope label, a timestamp, boolean or numeric detail, the previous receipt hash, and its own SHA-256 hash over a canonical encoding of the rest. The count is facts affected: stored, removed, hidden including dependents, expired, or exported. Incognito, a tombstone block, and a manifest only export count 0 because nothing was stored or exported. Validation errors append nothing. They are not policy decisions, and a release that clears no hold appends nothing either.
+
+No subject, predicate, value, tag, or fact id appears in a receipt. The outcome set and detail keys are closed and detail values are only booleans and counts, so there is no free text field where a fact value could hide. Scope names do appear, same as the manifest, so a scope name should stay a plain label.
+
+`consent_receipts()` returns copies, oldest first. `consent_receipt_summary()` returns zero filled counts by decision and by outcome, facts affected by decision, the head hash, and the verification result. `verify_consent_chain()` checks the closed schema, the index sequence, previous hash linkage, and every receipt hash, and reports the first bad index with a value free reason code. Editing a count, outcome, scope, timestamp, or detail, reordering receipts, or inserting or deleting one inside the chain fails verification at that index. `verify_consent_receipts(receipts)` runs the same check on a presented copy, so an auditor can verify a chain without holding the store.
+
+A hash chain alone cannot detect tail truncation or a wholesale rewrite with recomputed hashes. Both verifiers accept `expected_head` and `expected_length` from an anchor recorded outside the store, and the summary head hash is the value to anchor. The chain persists in the store file. A saved chain that fails verification is rejected on load instead of trusted. A file saved before the chain existed loads with an empty chain, and new receipts start from genesis, so earlier decisions are simply not receipted.
+
 ## Quick start
 
 No dependencies. Python 3.11 or newer.
@@ -51,6 +69,8 @@ expired removed: 2
 retention search after expiry: []
 re ingestion after expiry: stored
 export manifest final counts: {"expired_total": 2, "forgotten_total": 2, "incognito_total": 1, "retention_bounded": 0, "stored": 3, "tombstones": 2, "visible": 3, "visible_with_hold_in_other_scope": 0, "withheld_derived": 0, "withheld_direct": 0, "withheld_in_scope": 0}
+consent receipts: 15 {"expire": 1, "export": 2, "forget": 1, "remember": 9, "withhold": 2}
+consent chain verified: True
 ```
 
 ## Evaluation
@@ -87,10 +107,13 @@ store.remember("user", "session note", "gate code seven", expires_at=1893456000.
 store.expire_due()                     # retention sweep, also runs on every operation
 store.export(scope="work")             # visible facts plus value free manifest
 store.export_manifest(scope="work")    # manifest alone, no fact content at all
-store.save("memory.json")              # facts, holds, tombstones, audit
+store.consent_receipts()               # hash chained decision receipts, no values
+store.consent_receipt_summary()        # counts by decision and outcome, head hash
+store.verify_consent_chain()           # schema, linkage, and hash check
+store.save("memory.json")              # facts, holds, tombstones, audit, receipts
 ```
 
-The audit log records event type and count only. No values, no subjects. Error messages never echo a fact value.
+The audit log records event type and count only. No values, no subjects. Error messages never echo a fact value. Consent receipts carry the same rule further: a closed schema with no free text field, chained so an edited history fails verification.
 
 ## Limits, stated plainly
 
@@ -100,13 +123,14 @@ The audit log records event type and count only. No values, no subjects. Error m
 - Retention has no background timer. An expired fact is removed at the next operation, at an explicit `expire_due()` sweep, or on load, whichever comes first. Until then it can still sit in memory or in a store file saved before the bound. Copies outside this store are not reached.
 - Withhold is a visibility rule inside this store. It is not encryption and not access control against someone who can read the store file.
 - The export manifest is value free, not information free. Counts, lineage depths, hold scopes, and expiry buckets reveal how much restricted material exists and when controls lapse. Treat an export as metadata disclosure and share it only where quantities are safe to reveal.
+- The consent receipt chain proves the presented history was not edited, reordered, or cut in the middle. It does not prove the tail is complete or that a wholesale rewrite did not happen. Anchor the summary head hash and receipt count outside the store and pass them to the verifier for that. Receipt timestamps come from the store clock, so they are only as trustworthy as that clock. Receipt counts and scope labels are metadata, same as the manifest.
 - Search is token overlap. There is no embedding index yet, so there is no vector copy to purge. Adding one means the index purge path has to cover it, and the tests here are written to catch a channel that forgets to.
 
 ## Layout
 
-- `src/memgate/store.py` — the store, controls, gated reads, persistence
+- `src/memgate/store.py` — the store, controls, gated reads, export manifest, consent receipt chain, persistence
 - `src/memgate/evaluate.py` — three store control versus utility evaluation
 - `src/memgate/cli.py` — demo and evaluate commands
-- `tests/test_memgate.py` — 56 tests, including saved byte scans after incognito, forget, and retention expiry, per scope hold expiry and release cases, load time purge of a file saved before a retention bound, and manifest reconciliation, value free scans, scope relativity, and save and load round trips
+- `tests/test_memgate.py` — 69 tests, including saved byte scans after incognito, forget, and retention expiry, per scope hold expiry and release cases, load time purge of a file saved before a retention bound, manifest reconciliation, value free scans, scope relativity, consent chain tamper, reorder, deletion, and truncation cases, and save and load round trips
 
 See ARCHITECTURE.md for the design and SECURITY.md for the threat model.
