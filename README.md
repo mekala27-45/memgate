@@ -233,3 +233,13 @@ usually typos or abandoned labels. Fact values never appear.
 
 Limits: the report counts labels as written. It does not merge near
 duplicate tags, because that merge is a user decision.
+
+## Consent decision summary
+
+Receipts prove each policy decision happened. The summary shows the
+shape: decision and outcome counts, facts touched, withhold share,
+and unknown decisions named apart as a version skew finding. Counts
+and labels only, never fact values.
+
+Limits: the summary reads receipts as recorded. It cannot tell a
+correct withhold from an overcautious one.

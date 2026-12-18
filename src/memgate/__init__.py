@@ -1,3 +1,4 @@
+from .consent_summary import ConsentSummary, consent_summary
 from .expiry_forecast import ExpiringRecord, ExpiryForecast, forecast_expiry
 from .lineage_report import LineageReport, lineage_report
 from .recall_audit import (
@@ -25,6 +26,7 @@ from .tag_report import TagReport, tag_report
 
 __all__ = [
     "AuditFinding",
+    "ConsentSummary",
     "CONSENT_DECISIONS",
     "CONSENT_GENESIS_HASH",
     "BlockedByTombstone",
@@ -43,6 +45,7 @@ __all__ = [
     "TagReport",
     "UnknownFact",
     "audit_records",
+    "consent_summary",
     "audit_store",
     "forecast_expiry",
     "lineage_report",
