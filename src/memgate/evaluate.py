@@ -18,6 +18,8 @@ score zero. Leaks are counted per read channel: search, list, export, get.
 
 from __future__ import annotations
 
+import json
+
 from .store import MemoryStore, normalize
 
 
@@ -173,8 +175,9 @@ def _leaks(store, marker: str, fact_id, scope: str) -> list[str]:
         channels.append("search")
     if any(marker in normalize(f["value"]) for f in store.list_facts(scope=scope)):
         channels.append("list")
-    if any(marker in normalize(f["value"])
-           for f in store.export(scope=scope)["facts"]):
+    # Scan the whole export document, manifest included, not just the facts
+    # list. A manifest that echoed a restricted value would be a leak too.
+    if marker in normalize(json.dumps(store.export(scope=scope))):
         channels.append("export")
     if fact_id and store.get(fact_id, scope=scope) is not None:
         channels.append("get")

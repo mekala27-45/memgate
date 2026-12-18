@@ -20,7 +20,7 @@ Incognito writes nothing. The receipt says so. Because no parent row exists, a d
 
 All operations hold one reentrant lock. Concurrent writers and a concurrent forget stay consistent, and a test covers that.
 
-Persistence is one JSON file: facts with their retention bounds, holds, tombstones, salt, audit. Export is a separate, narrower document: visible facts only.
+Persistence is one JSON file: facts with their retention bounds, holds, tombstones, salt, audit. Export is a separate, narrower document: visible facts plus a value free manifest. The manifest is built under the same lock, after the retention purge, from the same hidden set the facts list uses, so the two halves cannot disagree about visibility. It reports counts by control state (withheld split into directly held and hidden through lineage, plus visible here but held in another scope), a lineage depth histogram and retention expiry buckets split visible and withheld, active hold scopes with their next expiry, the tombstone count, and lifetime forgotten, expired, and incognito totals read from the audit counts. Lineage depth is the longest `derived_from` chain, computed to a fixpoint so a hand edited file with a missing parent or a cycle resolves instead of looping. `export_manifest` returns the manifest alone for an auditor who should not receive even the visible facts. The facts list shape is unchanged, so existing export readers keep working. No subject, predicate, value, tag, fact id, tombstone hash, or salt crosses in the manifest. Hold scope names and quantities do, which makes an export a metadata disclosure even though it is value free.
 
 ## Failure modes considered
 
@@ -33,6 +33,7 @@ Persistence is one JSON file: facts with their retention bounds, holds, tombston
 - Retention confused with forget: expiry writes no tombstone and re ingestion is tested as allowed, while forget blocks it.
 - Over suppression scoring as control: the evaluation reports utility separately and uses a harmonic joint score.
 - Value leakage through errors or audit: messages and audit entries carry no values, and tests scan saved bytes.
+- Audit manifest leaking restricted content: the manifest carries counts, depths, buckets, and scope names only, the evaluation export probe scans the whole export document including the manifest, and tests scan manifest JSON for withheld, forgotten, incognito, and expired markers plus fact ids and salt. The residual risk is quantity disclosure, stated in the README.
 
 ## Known gaps
 

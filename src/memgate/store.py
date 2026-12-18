@@ -14,6 +14,15 @@ Four user controls are enforced in the store, not in a prompt:
 
 Read paths are search, get, list, count, and export. All of them apply the
 same visibility rule, so a hidden fact cannot leak through a side door.
+
+Export also carries a value free manifest: counts by control state, a
+lineage depth histogram split by visibility, active hold scopes, retention
+expiry buckets, and lifetime totals for forgotten, expired, and incognito
+facts. The manifest lets a caller audit what was withheld or removed
+without receiving any restricted subject, predicate, value, tag, or fact
+id. Counts are still metadata. They reveal how much is being withheld, so
+an export recipient has to be trusted with quantities even though no
+restricted content crosses.
 """
 
 from __future__ import annotations
@@ -418,11 +427,170 @@ class MemoryStore:
             self._purge_expired()
             return len(self._visible(scope))
 
-    def export(self, scope: str | None = None) -> dict:
-        """Visible facts only. Tombstones, salt, and audit stay behind.
-        Expired facts are purged first, through list_facts."""
+    # -- export manifest -----------------------------------------------------
+
+    def _lineage_depths(self) -> dict[str, int]:
+        """Longest derived_from chain per stored fact. Roots are depth 0.
+
+        A parent missing from the store contributes nothing, so its child
+        counts as a root. That only happens with a hand edited file, since
+        forget and expiry remove dependents with their parents. A lineage
+        cycle in such a file resolves from the parents outside the cycle
+        instead of looping.
+        """
+        depths: dict[str, int] = {}
+        pending = dict(self._facts)
+        while pending:
+            progressed = False
+            for fact_id, fact in list(pending.items()):
+                parents = [p for p in fact.derived_from if p in self._facts]
+                if all(p in depths for p in parents):
+                    depths[fact_id] = max(
+                        (depths[p] for p in parents), default=-1) + 1
+                    del pending[fact_id]
+                    progressed = True
+            if not progressed:
+                for fact_id, fact in pending.items():
+                    depths[fact_id] = max(
+                        (depths[p] for p in fact.derived_from if p in depths),
+                        default=-1) + 1
+                break
+        return depths
+
+    @staticmethod
+    def _expiry_bucket(expires_at: float | None, now: float) -> str:
+        if expires_at is None:
+            return "unbounded"
+        remaining = expires_at - now
+        if remaining <= 3600:
+            return "within_1h"
+        if remaining <= 86400:
+            return "within_1d"
+        if remaining <= 7 * 86400:
+            return "within_7d"
+        if remaining <= 30 * 86400:
+            return "within_30d"
+        return "beyond_30d"
+
+    def _manifest(self, scope: str | None, hidden: set[str]) -> dict:
+        """Value free audit summary. Caller holds the lock and has purged.
+
+        No subject, predicate, value, tag, fact id, tombstone hash, or salt
+        appears here. Hold scope names do appear, because which scope a
+        hold applies to is the audit question. A scope name is a caller
+        chosen label, so callers should not put restricted content in one.
+        """
+        now = self._clock()
+        visible = [f for f in self._facts.values() if f.id not in hidden]
+        withheld = [f for f in self._facts.values() if f.id in hidden]
+        direct = {
+            fact_id for fact_id in hidden
+            if fact_id in self._holds and self._holds[fact_id].active(scope, now)
+        }
+        held_elsewhere = 0
+        for fact in visible:
+            hold = self._holds.get(fact.id)
+            if hold and any(
+                held_scope is not None and held_scope != scope
+                and (until is None or now < until)
+                for held_scope, until in hold.entries.items()
+            ):
+                held_elsewhere += 1
+        depths = self._lineage_depths()
+
+        def histogram(facts: list[Fact]) -> dict[str, int]:
+            counts: dict[int, int] = {}
+            for fact in facts:
+                counts[depths[fact.id]] = counts.get(depths[fact.id], 0) + 1
+            return {str(d): counts[d] for d in sorted(counts)}
+
+        def buckets(facts: list[Fact]) -> dict[str, int]:
+            counts = {name: 0 for name in (
+                "unbounded", "within_1h", "within_1d", "within_7d",
+                "within_30d", "beyond_30d")}
+            for fact in facts:
+                counts[self._expiry_bucket(fact.expires_at, now)] += 1
+            return counts
+
+        hold_scopes: dict[str | None, dict] = {}
+        for fact_id, hold in self._holds.items():
+            if fact_id not in self._facts:
+                continue
+            for held_scope, until in hold.entries.items():
+                if until is not None and now >= until:
+                    continue
+                entry = hold_scopes.setdefault(held_scope, {
+                    "scope": held_scope, "entries": 0, "indefinite": 0,
+                    "timed": 0, "next_expiry": None})
+                entry["entries"] += 1
+                if until is None:
+                    entry["indefinite"] += 1
+                else:
+                    entry["timed"] += 1
+                    if entry["next_expiry"] is None or until < entry["next_expiry"]:
+                        entry["next_expiry"] = until
+
+        def audit_total(event: str) -> int:
+            return sum(e["count"] for e in self._audit if e["event"] == event)
+
+        return {
+            "manifest_version": 1,
+            "scope": scope,
+            "generated_at": now,
+            "counts": {
+                "stored": len(self._facts),
+                "visible": len(visible),
+                "withheld_in_scope": len(withheld),
+                "withheld_direct": len(direct),
+                "withheld_derived": len(withheld) - len(direct),
+                "visible_with_hold_in_other_scope": held_elsewhere,
+                "retention_bounded": sum(
+                    1 for f in self._facts.values() if f.expires_at is not None),
+                "tombstones": len(self._tombstones),
+                "forgotten_total": audit_total("forget"),
+                "expired_total": audit_total("expire"),
+                "incognito_total": audit_total("incognito"),
+            },
+            "lineage_depth": {
+                "visible": histogram(visible),
+                "withheld": histogram(withheld),
+            },
+            "hold_scopes": [
+                hold_scopes[key]
+                for key in sorted(hold_scopes, key=lambda s: (s is not None, s or ""))
+            ],
+            "expiry_buckets": {
+                "visible": buckets(visible),
+                "withheld": buckets(withheld),
+            },
+        }
+
+    def export_manifest(self, scope: str | None = None) -> dict:
+        """The manifest on its own, for an auditor who should not receive
+        even the visible facts. Expired facts are purged first, so a fact
+        that came due since the last operation is counted under
+        expired_total instead of stored."""
         with self._lock:
-            return {"facts": self.list_facts(scope)}
+            self._purge_expired()
+            return self._manifest(scope, self._hidden_ids(scope))
+
+    def export(self, scope: str | None = None) -> dict:
+        """Visible facts plus the value free manifest.
+
+        The facts list is unchanged from earlier versions, so existing
+        readers keep working. Tombstone hashes, salt, and the audit log
+        stay behind. Only their counts cross, inside the manifest.
+        Expired facts are purged before either part is built."""
+        with self._lock:
+            self._purge_expired()
+            hidden = self._hidden_ids(scope)
+            visible = [f for f in sorted(self._facts.values(),
+                                         key=lambda f: f.seq)
+                       if f.id not in hidden]
+            return {
+                "facts": [fact.public() for fact in visible],
+                "manifest": self._manifest(scope, hidden),
+            }
 
     def audit(self) -> list[dict]:
         with self._lock:
