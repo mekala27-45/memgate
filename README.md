@@ -212,3 +212,14 @@ ids and counts only, never fact values.
 
 Limits: the report reads the snapshot it is given. Parents withheld
 from that snapshot read as dangling.
+
+## Scope balance
+
+Scope quotas only speak when a write is refused. The scope balance
+report shows the shape before refusal: fact counts, value and record
+bytes, share of the store, and headroom against fact and byte quotas,
+with scopes near or over their ceiling named. Output carries counts
+and bytes only, never fact values.
+
+Limits: record bytes measure the serialized snapshot row, which can
+differ from the store file layout after compaction.

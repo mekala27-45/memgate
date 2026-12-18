@@ -6,6 +6,7 @@ from .recall_audit import (
     audit_records,
     audit_store,
 )
+from .scope_balance import ScopeBalance, ScopeBalanceReport, scope_balance_report
 from .store import (
     CONSENT_DECISIONS,
     CONSENT_GENESIS_HASH,
@@ -34,6 +35,8 @@ __all__ = [
     "MemoryStore",
     "QuotaExceeded",
     "RecallAuditReport",
+    "ScopeBalance",
+    "ScopeBalanceReport",
     "Receipt",
     "ScopeQuota",
     "UnknownFact",
@@ -42,6 +45,7 @@ __all__ = [
     "forecast_expiry",
     "lineage_report",
     "normalize",
+    "scope_balance_report",
     "verify_consent_receipts",
 ]
 __version__ = "0.1.0"
