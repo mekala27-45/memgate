@@ -1,3 +1,9 @@
+from .recall_audit import (
+    AuditFinding,
+    RecallAuditReport,
+    audit_records,
+    audit_store,
+)
 from .store import (
     CONSENT_DECISIONS,
     CONSENT_GENESIS_HASH,
@@ -14,6 +20,7 @@ from .store import (
 )
 
 __all__ = [
+    "AuditFinding",
     "CONSENT_DECISIONS",
     "CONSENT_GENESIS_HASH",
     "BlockedByTombstone",
@@ -21,9 +28,12 @@ __all__ = [
     "MemgateError",
     "MemoryStore",
     "QuotaExceeded",
+    "RecallAuditReport",
     "Receipt",
     "ScopeQuota",
     "UnknownFact",
+    "audit_records",
+    "audit_store",
     "normalize",
     "verify_consent_receipts",
 ]

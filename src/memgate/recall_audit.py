@@ -1,0 +1,365 @@
+"""Recall audit over a memory store snapshot.
+
+The store controls decide what may be recalled. This audit checks a
+snapshot from the outside and reports where recall still reaches
+material it should not: expired records that are still present in a
+recallable set, withheld or forgotten values surfacing through search
+or export, duplicate normalized values, and records missing provenance
+fields.
+
+Findings are value free. A finding names record ids, a severity, and a
+short fingerprint of the normalized value involved. It never echoes a
+subject, predicate, value, or tag, so an audit report can travel to
+people who should not receive the restricted content itself.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+
+from .store import MemoryStore, normalize
+
+SEVERITIES = ("critical", "high", "medium", "low")
+_SEVERITY_RANK = {name: index for index, name in enumerate(SEVERITIES)}
+_SEVERITY_PENALTY = {"critical": 40, "high": 20, "medium": 8, "low": 3}
+DEFAULT_PROVENANCE_FIELDS = ("id", "subject", "predicate", "derived_from")
+
+
+def _fingerprint(normalized_value: str) -> str:
+    return hashlib.sha256(normalized_value.encode("utf-8")).hexdigest()[:12]
+
+
+@dataclass(frozen=True)
+class AuditFinding:
+    code: str
+    severity: str
+    message: str
+    record_ids: tuple[str, ...] = ()
+    surface: str | None = None
+    value_fingerprint: str | None = None
+
+    def to_dict(self) -> dict:
+        return {
+            "code": self.code,
+            "severity": self.severity,
+            "message": self.message,
+            "record_ids": list(self.record_ids),
+            "surface": self.surface,
+            "value_fingerprint": self.value_fingerprint,
+        }
+
+
+@dataclass
+class RecallAuditReport:
+    records_checked: int
+    findings: list[AuditFinding] = field(default_factory=list)
+    surfaces_checked: tuple[str, ...] = ()
+
+    @property
+    def score(self) -> int:
+        penalty = sum(_SEVERITY_PENALTY[item.severity] for item in self.findings)
+        return max(0, 100 - penalty)
+
+    @property
+    def grade(self) -> str:
+        if any(item.severity == "critical" for item in self.findings):
+            return "fail"
+        if self.score >= 95:
+            return "clean"
+        if self.score >= 80:
+            return "watch"
+        if self.score >= 50:
+            return "poor"
+        return "fail"
+
+    @property
+    def ok(self) -> bool:
+        return not any(
+            item.severity in {"critical", "high"} for item in self.findings
+        )
+
+    def counts_by_severity(self) -> dict[str, int]:
+        counts = {name: 0 for name in SEVERITIES}
+        for item in self.findings:
+            counts[item.severity] += 1
+        return counts
+
+    def to_dict(self) -> dict:
+        return {
+            "ok": self.ok,
+            "score": self.score,
+            "grade": self.grade,
+            "records_checked": self.records_checked,
+            "surfaces_checked": list(self.surfaces_checked),
+            "counts_by_severity": self.counts_by_severity(),
+            "findings": [item.to_dict() for item in self.findings],
+        }
+
+
+def _record_id(record: Mapping, position: int) -> str:
+    raw = record.get("id")
+    return raw if isinstance(raw, str) and raw.strip() else f"record-{position}"
+
+
+def _record_text(record: Mapping) -> str:
+    parts = []
+    for key in ("subject", "predicate", "value"):
+        value = record.get(key)
+        if isinstance(value, str):
+            parts.append(value)
+    tags = record.get("tags")
+    if isinstance(tags, (list, tuple)):
+        parts.extend(tag for tag in tags if isinstance(tag, str))
+    return normalize(" ".join(parts))
+
+
+def _surface_text(payload: object) -> str:
+    if isinstance(payload, str):
+        return normalize(payload)
+    return normalize(json.dumps(payload, sort_keys=True, default=str))
+
+
+def _restricted_entries(
+    withheld_values: Iterable[str], forgotten_values: Iterable[str]
+) -> list[tuple[str, str, str]]:
+    """Return kind, normalized value, fingerprint per restricted value.
+
+    Values that normalize to nothing are skipped. An empty normalized
+    value matches everywhere and would report leaks that are not there.
+    """
+    entries = []
+    seen = set()
+    for kind, values in (
+        ("withheld", withheld_values),
+        ("forgotten", forgotten_values),
+    ):
+        for value in values:
+            if not isinstance(value, str):
+                raise ValueError("restricted values must be strings")
+            normalized = normalize(value)
+            if not normalized or (kind, normalized) in seen:
+                continue
+            seen.add((kind, normalized))
+            entries.append((kind, normalized, _fingerprint(normalized)))
+    return entries
+
+
+def audit_records(
+    records: Iterable[Mapping],
+    *,
+    now: float | None = None,
+    withheld_values: Iterable[str] = (),
+    forgotten_values: Iterable[str] = (),
+    surfaces: Mapping[str, object] | None = None,
+    provenance_fields: Iterable[str] = DEFAULT_PROVENANCE_FIELDS,
+    check_lineage: bool = False,
+) -> RecallAuditReport:
+    """Audit plain record dicts, such as an export facts list.
+
+    Records passed here are treated as recallable. An expired record in
+    the set is therefore a finding, not a scheduling note. Withheld and
+    forgotten values are matched after the same normalization the store
+    uses, across subject, predicate, value, and tags, and across any
+    extra surfaces supplied as name to payload pairs, such as a search
+    result list or a serialized export document.
+
+    Provenance fields must be present. Subject and predicate must also
+    be non empty text, and derived_from must be a list or tuple. With
+    check_lineage, a derived_from parent absent from the snapshot is a
+    low finding. Leave it off for a scoped visible set, where a parent
+    can be legitimately withheld from that scope.
+    """
+    moment = time.time() if now is None else now
+    snapshot = list(records)
+    for record in snapshot:
+        if not isinstance(record, Mapping):
+            raise ValueError("audit records must be mappings")
+    findings: list[AuditFinding] = []
+    restricted = _restricted_entries(withheld_values, forgotten_values)
+    required = tuple(provenance_fields)
+    ids = [_record_id(record, index) for index, record in enumerate(snapshot)]
+    known_ids = {
+        record["id"]
+        for record in snapshot
+        if isinstance(record.get("id"), str) and record["id"].strip()
+    }
+
+    for index, record in enumerate(snapshot):
+        record_id = ids[index]
+        expires_at = record.get("expires_at")
+        if (
+            isinstance(expires_at, (int, float))
+            and not isinstance(expires_at, bool)
+            and moment >= expires_at
+        ):
+            findings.append(AuditFinding(
+                code="expired_recallable",
+                severity="high",
+                message="expired record is still in the recallable set",
+                record_ids=(record_id,),
+            ))
+        missing = []
+        for field_name in required:
+            if field_name not in record:
+                missing.append(field_name)
+            elif field_name in {"subject", "predicate", "id"}:
+                value = record[field_name]
+                if not isinstance(value, str) or not value.strip():
+                    missing.append(field_name)
+            elif field_name == "derived_from" and not isinstance(
+                record[field_name], (list, tuple)
+            ):
+                missing.append(field_name)
+        if missing:
+            findings.append(AuditFinding(
+                code="missing_provenance",
+                severity="medium",
+                message=(
+                    "record is missing provenance fields: "
+                    + ", ".join(sorted(missing))
+                ),
+                record_ids=(record_id,),
+            ))
+        if check_lineage:
+            parents = record.get("derived_from")
+            if isinstance(parents, (list, tuple)):
+                dangling = [
+                    parent for parent in parents
+                    if isinstance(parent, str) and parent not in known_ids
+                ]
+                if dangling:
+                    findings.append(AuditFinding(
+                        code="dangling_lineage",
+                        severity="low",
+                        message="record derives from parents absent from the snapshot",
+                        record_ids=(record_id,),
+                    ))
+        text = _record_text(record)
+        for kind, normalized, fingerprint in restricted:
+            if normalized in text:
+                findings.append(AuditFinding(
+                    code=f"{kind}_value_recallable",
+                    severity="critical",
+                    message=f"{kind} value is present in a recallable record",
+                    record_ids=(record_id,),
+                    surface="records",
+                    value_fingerprint=fingerprint,
+                ))
+
+    # Duplicate normalized facts are a store invariant break. The same
+    # normalized value under different subjects or predicates can be
+    # legitimate, so that case reports lower and separately.
+    by_fact: dict[tuple[str, str, str], list[str]] = {}
+    by_value: dict[str, list[tuple[str, tuple[str, str]]]] = {}
+    for index, record in enumerate(snapshot):
+        subject = record.get("subject")
+        predicate = record.get("predicate")
+        value = record.get("value")
+        if not all(isinstance(part, str) for part in (subject, predicate, value)):
+            continue
+        normalized_value = normalize(value)  # type: ignore[arg-type]
+        if not normalized_value:
+            continue
+        fact_key = (
+            normalize(subject),  # type: ignore[arg-type]
+            normalize(predicate),  # type: ignore[arg-type]
+            normalized_value,
+        )
+        by_fact.setdefault(fact_key, []).append(ids[index])
+        by_value.setdefault(normalized_value, []).append(
+            (ids[index], fact_key[:2])
+        )
+    for fact_key in sorted(by_fact):
+        group = sorted(by_fact[fact_key])
+        if len(group) > 1:
+            findings.append(AuditFinding(
+                code="duplicate_fact",
+                severity="medium",
+                message="records duplicate the same normalized fact",
+                record_ids=tuple(group),
+                value_fingerprint=_fingerprint(fact_key[2]),
+            ))
+    for normalized_value in sorted(by_value):
+        group = by_value[normalized_value]
+        contexts = {context for _record, context in group}
+        if len(group) > 1 and len(contexts) > 1:
+            findings.append(AuditFinding(
+                code="duplicate_value",
+                severity="low",
+                message="same normalized value appears under different contexts",
+                record_ids=tuple(sorted(record for record, _ctx in group)),
+                value_fingerprint=_fingerprint(normalized_value),
+            ))
+
+    surface_names = []
+    for surface in sorted(surfaces or {}):
+        surface_names.append(surface)
+        text = _surface_text((surfaces or {})[surface])
+        for kind, normalized, fingerprint in restricted:
+            if normalized in text:
+                findings.append(AuditFinding(
+                    code=f"{kind}_value_leak",
+                    severity="critical",
+                    message=f"{kind} value leaks through the {surface} surface",
+                    surface=surface,
+                    value_fingerprint=fingerprint,
+                ))
+
+    findings.sort(key=lambda item: (
+        _SEVERITY_RANK[item.severity],
+        item.code,
+        item.surface or "",
+        item.record_ids,
+        item.value_fingerprint or "",
+    ))
+    return RecallAuditReport(
+        records_checked=len(snapshot),
+        findings=findings,
+        surfaces_checked=tuple(surface_names),
+    )
+
+
+def audit_store(
+    store: MemoryStore,
+    *,
+    scope: str | None = None,
+    now: float | None = None,
+    withheld_values: Iterable[str] = (),
+    forgotten_values: Iterable[str] = (),
+    provenance_fields: Iterable[str] = DEFAULT_PROVENANCE_FIELDS,
+) -> RecallAuditReport:
+    """Audit a live store through its public read paths only.
+
+    The recallable set is list_facts for the scope. Each restricted
+    value is also probed through search in that scope, and the full
+    export document for the scope is scanned as text, manifest
+    included. Withheld values name material that must stay hidden in
+    this scope. Forgotten values must stay hidden in every scope.
+
+    Every public read purges due expiry first, so an expired record
+    that a read would still serve cannot hide here. Passing a now
+    ahead of the store clock still flags records whose bound falls
+    before that moment, which is the pre expiry warning case.
+    """
+    withheld = tuple(withheld_values)
+    forgotten = tuple(forgotten_values)
+    records = store.list_facts(scope=scope)
+    surfaces: dict[str, object] = {"export": store.export(scope=scope)}
+    for value in withheld + forgotten:
+        if isinstance(value, str) and normalize(value):
+            surfaces.setdefault("search", [])
+            surfaces["search"] = list(surfaces["search"]) + store.search(  # type: ignore[arg-type]
+                value, scope=scope
+            )
+    return audit_records(
+        records,
+        now=now,
+        withheld_values=withheld,
+        forgotten_values=forgotten,
+        surfaces=surfaces,
+        provenance_fields=provenance_fields,
+    )
