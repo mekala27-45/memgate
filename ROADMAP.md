@@ -1,6 +1,6 @@
 # Roadmap
 
-Done: incognito, forget with lineage cascade and tombstones, scoped withhold with expiry, retention expiry with lineage cascade and load time purge, gated reads, JSON persistence, audit log, three store evaluation.
+Done: incognito, forget with lineage cascade and tombstones, scoped withhold with expiry, retention expiry with lineage cascade and load time purge, gated reads, JSON persistence, audit log, three store evaluation, value free export manifest with control state counts, lineage depth histogram, hold scopes, and expiry buckets.
 
 Next, in order:
 

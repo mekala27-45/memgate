@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import sys
 import tempfile
@@ -15,6 +17,7 @@ from memgate import (  # noqa: E402
     UnknownFact,
     normalize,
 )
+from memgate.cli import demo  # noqa: E402
 from memgate.evaluate import evaluate  # noqa: E402
 
 
@@ -35,7 +38,10 @@ class IncognitoTests(unittest.TestCase):
         self.assertIsNone(receipt.fact_id)
         self.assertEqual(store.count(), 0)
         self.assertEqual(store.search("secret"), [])
-        self.assertEqual(store.export(), {"facts": []})
+        exported = store.export()
+        self.assertEqual(exported["facts"], [])
+        self.assertEqual(exported["manifest"]["counts"]["stored"], 0)
+        self.assertEqual(exported["manifest"]["counts"]["incognito_total"], 1)
 
     def test_incognito_cannot_seed_derived_fact(self):
         store = MemoryStore(salt="t")
@@ -426,13 +432,242 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(store.search("Northwind"), [])
         self.assertEqual(store.count(), 80)
 
-    def test_export_excludes_tombstones_and_salt(self):
-        store = MemoryStore(salt="t")
+    def test_export_excludes_tombstone_hashes_and_salt(self):
+        store = MemoryStore(salt="zqxsaltvalue")
         root = store.remember("user", "employer", "Northwind Traders").fact_id
         store.forget(root)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "store.json"
+            store.save(path)
+            saved = json.loads(path.read_text(encoding="utf-8"))
         exported = json.dumps(store.export())
-        self.assertNotIn("tombstone", exported)
-        self.assertNotIn("salt", exported)
+        # The count crosses in the manifest. The hashes and salt do not.
+        self.assertEqual(store.export()["manifest"]["counts"]["tombstones"], 1)
+        for tombstone in saved["tombstones"]:
+            self.assertNotIn(tombstone, exported)
+        self.assertNotIn("zqxsaltvalue", exported)
+        self.assertNotIn('"salt"', exported)
+
+
+class ExportManifestTests(unittest.TestCase):
+    def setUp(self):
+        self.now = [1000.0]
+        self.store = MemoryStore(salt="t", clock=lambda: self.now[0])
+        allowed = self.store.remember("user", "prefers", "morning flights").fact_id
+        self.store.remember("user", "seat", "window seat", derived_from=(allowed,))
+        self.held = self.store.remember("user", "salary band", "band seven").fact_id
+        self.store.remember(
+            "user", "bonus", "seven percent bonus", derived_from=(self.held,),
+            expires_at=1000.0 + 90000.0)
+        self.elsewhere = self.store.remember("user", "town", "Riverton").fact_id
+        self.store.remember("user", "session note", "gate code seven",
+                            expires_at=2800.0)
+        forgotten = self.store.remember("user", "employer", "Northwind Traders").fact_id
+        self.store.remember("user", "badge", "Northwind blue badge",
+                            derived_from=(forgotten,))
+        self.store.forget(forgotten)
+        self.store.remember("user", "diagnosis", "private condition", incognito=True)
+        self.store.withhold(self.held, scope="work")
+        self.store.withhold(self.held, scope="home", until=1100.0)
+        self.store.withhold(self.elsewhere, scope="home")
+
+    def test_counts_reconcile_across_control_states(self):
+        manifest = self.store.export(scope="work")["manifest"]
+        self.assertEqual(manifest["manifest_version"], 1)
+        self.assertEqual(manifest["scope"], "work")
+        self.assertEqual(manifest["generated_at"], 1000.0)
+        self.assertEqual(manifest["counts"], {
+            "stored": 6, "visible": 4, "withheld_in_scope": 2,
+            "withheld_direct": 1, "withheld_derived": 1,
+            "visible_with_hold_in_other_scope": 1, "retention_bounded": 2,
+            "tombstones": 2, "forgotten_total": 2, "expired_total": 0,
+            "incognito_total": 1,
+        })
+        counts = manifest["counts"]
+        self.assertEqual(counts["stored"],
+                         counts["visible"] + counts["withheld_in_scope"])
+        self.assertEqual(manifest["lineage_depth"], {
+            "visible": {"0": 3, "1": 1}, "withheld": {"0": 1, "1": 1}})
+        self.assertEqual(manifest["expiry_buckets"]["visible"], {
+            "unbounded": 3, "within_1h": 1, "within_1d": 0, "within_7d": 0,
+            "within_30d": 0, "beyond_30d": 0})
+        self.assertEqual(manifest["expiry_buckets"]["withheld"], {
+            "unbounded": 1, "within_1h": 0, "within_1d": 0, "within_7d": 1,
+            "within_30d": 0, "beyond_30d": 0})
+        self.assertEqual(manifest["hold_scopes"], [
+            {"scope": "home", "entries": 2, "indefinite": 1, "timed": 1,
+             "next_expiry": 1100.0},
+            {"scope": "work", "entries": 1, "indefinite": 1, "timed": 0,
+             "next_expiry": None},
+        ])
+
+    def test_manifest_is_scope_relative(self):
+        home = self.store.export_manifest(scope="home")["counts"]
+        self.assertEqual((home["visible"], home["withheld_in_scope"],
+                          home["withheld_direct"], home["withheld_derived"],
+                          home["visible_with_hold_in_other_scope"]),
+                         (3, 3, 2, 1, 0))
+        unscoped = self.store.export_manifest()["counts"]
+        self.assertEqual((unscoped["visible"], unscoped["withheld_in_scope"],
+                          unscoped["visible_with_hold_in_other_scope"]),
+                         (6, 0, 2))
+        self.store.withhold(self.held)
+        every = self.store.export_manifest(scope="anything")
+        self.assertEqual(every["counts"]["withheld_in_scope"], 2)
+        self.assertEqual(every["hold_scopes"][0]["scope"], None)
+
+    def test_manifest_carries_no_restricted_content(self):
+        store = MemoryStore(salt="zqxsalt", clock=lambda: self.now[0])
+        store.remember("user", "prefers", "morning flights")
+        held = store.remember("zqxsubject", "zqxpredicate", "zqxheldvalue",
+                              tags=("zqxtag",)).fact_id
+        child = store.remember("user", "note", "zqxchildvalue",
+                               derived_from=(held,)).fact_id
+        forgotten = store.remember("user", "employer", "zqxforgottenvalue").fact_id
+        store.forget(forgotten)
+        store.remember("user", "diagnosis", "zqxincognitovalue", incognito=True)
+        expiring = store.remember("user", "session", "zqxexpiredvalue",
+                                  expires_at=1010.0).fact_id
+        store.withhold(held, scope="work")
+        self.now[0] = 1010.0
+        exported = store.export(scope="work")
+        manifest_json = json.dumps(exported["manifest"])
+        whole = json.dumps(exported)
+        for marker in ("zqxsubject", "zqxpredicate", "zqxheldvalue", "zqxtag",
+                       "zqxchildvalue", "zqxforgottenvalue",
+                       "zqxincognitovalue", "zqxexpiredvalue", "zqxsalt"):
+            self.assertNotIn(marker, manifest_json)
+            self.assertNotIn(marker, whole)
+        for fact_id in (held, child, forgotten, expiring):
+            self.assertNotIn(f'"{fact_id}"', manifest_json)
+        self.assertEqual(exported["manifest"]["counts"]["expired_total"], 1)
+        self.assertEqual([f["value"] for f in exported["facts"]],
+                         ["morning flights"])
+
+    def test_export_shape_is_backward_compatible(self):
+        exported = self.store.export(scope="work")
+        self.assertEqual(set(exported), {"facts", "manifest"})
+        self.assertEqual(exported["facts"], self.store.list_facts(scope="work"))
+        self.assertEqual(exported["manifest"],
+                         self.store.export_manifest(scope="work"))
+        self.assertEqual(exported["manifest"]["counts"]["visible"],
+                         self.store.count(scope="work"))
+
+    def test_expiry_moves_facts_to_expired_total_on_every_channel(self):
+        store = MemoryStore(salt="t", clock=lambda: self.now[0])
+        temp = store.remember("user", "session note", "gate code seven",
+                              expires_at=1010.0).fact_id
+        child = store.remember("user", "reminder", "use the gate code",
+                               derived_from=(temp,)).fact_id
+        store.remember("user", "prefers", "morning flights")
+        before = store.export_manifest()
+        self.assertEqual(before["expiry_buckets"]["visible"]["within_1h"], 1)
+        self.assertEqual(before["counts"]["expired_total"], 0)
+        self.now[0] = 1010.0
+        exported = store.export()
+        self.assertEqual([f["value"] for f in exported["facts"]],
+                         ["morning flights"])
+        self.assertEqual(exported["manifest"]["counts"]["stored"], 1)
+        self.assertEqual(exported["manifest"]["counts"]["expired_total"], 2)
+        self.assertEqual(store.search("gate"), [])
+        self.assertIsNone(store.get(temp))
+        self.assertIsNone(store.get(child))
+        self.assertEqual(store.count(), 1)
+
+    def test_lapsed_hold_leaves_manifest_other_scope_stays(self):
+        store = MemoryStore(salt="t", clock=lambda: self.now[0])
+        pay = store.remember("user", "salary band", "band seven").fact_id
+        store.withhold(pay, scope="work", until=1010.0)
+        store.withhold(pay, scope="home")
+        self.now[0] = 1010.0
+        work = store.export_manifest(scope="work")
+        self.assertEqual(work["counts"]["withheld_in_scope"], 0)
+        self.assertEqual([h["scope"] for h in work["hold_scopes"]], ["home"])
+        home = store.export_manifest(scope="home")
+        self.assertEqual(home["counts"]["withheld_in_scope"], 1)
+
+    def test_manifest_survives_save_and_load(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "store.json"
+            self.store.save(path)
+            loaded = MemoryStore.load(path, clock=lambda: self.now[0])
+        self.assertEqual(loaded.export(scope="work"),
+                         self.store.export(scope="work"))
+        self.assertEqual(loaded.export_manifest(scope="home"),
+                         self.store.export_manifest(scope="home"))
+
+    def test_load_after_bound_counts_expired_in_manifest(self):
+        store = MemoryStore(salt="t", clock=lambda: self.now[0])
+        temp = store.remember("user", "session note", "gate code seven",
+                              expires_at=1010.0).fact_id
+        store.remember("user", "reminder", "use the gate code",
+                       derived_from=(temp,))
+        store.remember("user", "prefers", "morning flights")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "store.json"
+            store.save(path)
+            self.now[0] = 5000.0
+            loaded = MemoryStore.load(path, clock=lambda: self.now[0])
+        manifest = loaded.export_manifest()
+        self.assertEqual(manifest["counts"]["stored"], 1)
+        self.assertEqual(manifest["counts"]["expired_total"], 2)
+        self.assertNotIn("gate", json.dumps(loaded.export()))
+
+    def test_lineage_depth_multi_parent_and_direct_precedence(self):
+        store = MemoryStore(salt="t", clock=lambda: self.now[0])
+        root = store.remember("user", "a", "alpha").fact_id
+        left = store.remember("user", "b", "bravo", derived_from=(root,)).fact_id
+        right = store.remember("user", "c", "charlie", derived_from=(root,)).fact_id
+        joined = store.remember("user", "d", "delta",
+                                derived_from=(left, right)).fact_id
+        store.remember("user", "e", "echo", derived_from=(joined,))
+        manifest = store.export_manifest()
+        self.assertEqual(manifest["lineage_depth"]["visible"],
+                         {"0": 1, "1": 2, "2": 1, "3": 1})
+        store.withhold(left, scope="work")
+        held = store.export_manifest(scope="work")
+        self.assertEqual(held["counts"]["withheld_direct"], 1)
+        self.assertEqual(held["counts"]["withheld_derived"], 2)
+        self.assertEqual(held["lineage_depth"]["withheld"],
+                         {"1": 1, "2": 1, "3": 1})
+        self.assertEqual(held["lineage_depth"]["visible"], {"0": 1, "1": 1})
+        store.withhold(joined, scope="work")
+        both = store.export_manifest(scope="work")["counts"]
+        self.assertEqual((both["withheld_direct"], both["withheld_derived"]),
+                         (2, 1))
+
+    def test_expiry_bucket_boundaries(self):
+        store = MemoryStore(salt="t", clock=lambda: self.now[0])
+        for label, offset in (("hour", 3600.0), ("day", 3601.0),
+                              ("week", 86401.0), ("month", 7 * 86400.0 + 1),
+                              ("later", 30 * 86400.0 + 1)):
+            store.remember("user", label, f"value {label}",
+                           expires_at=self.now[0] + offset)
+        store.remember("user", "open", "value open")
+        self.assertEqual(store.export_manifest()["expiry_buckets"]["visible"], {
+            "unbounded": 1, "within_1h": 1, "within_1d": 1, "within_7d": 1,
+            "within_30d": 1, "beyond_30d": 1})
+
+    def test_empty_store_manifest_is_zero_filled(self):
+        manifest = MemoryStore(salt="t", clock=lambda: self.now[0]).export_manifest()
+        self.assertTrue(all(value == 0 for value in manifest["counts"].values()))
+        self.assertEqual(manifest["lineage_depth"], {"visible": {}, "withheld": {}})
+        self.assertEqual(manifest["hold_scopes"], [])
+        self.assertTrue(all(
+            value == 0
+            for side in manifest["expiry_buckets"].values()
+            for value in side.values()))
+
+    def test_demo_prints_manifest_counts(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(demo(), 0)
+        text = out.getvalue()
+        self.assertIn("export manifest work counts:", text)
+        self.assertIn('"withheld_in_scope": 1', text)
+        self.assertIn("export manifest final counts:", text)
+        self.assertIn('"expired_total": 2', text)
+        self.assertIn('"tombstones": 2', text)
 
 
 class EvaluateTests(unittest.TestCase):

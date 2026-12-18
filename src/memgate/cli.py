@@ -27,6 +27,9 @@ def demo() -> int:
     except BlockedByTombstone:
         print("re ingestion: blocked by tombstone")
     store.withhold(pay, scope="work")
+    print("export manifest work counts:",
+          json.dumps(store.export(scope="work")["manifest"]["counts"],
+                     sort_keys=True))
     print("salary in work scope:", store.search("salary", scope="work"))
     print("salary in home scope:", len(store.search("salary", scope="home")))
     store.release(pay, scope="work")
@@ -41,6 +44,8 @@ def demo() -> int:
     print("retention search after expiry:", store.search("gate"))
     again = store.remember("user", "session note", "gate code seven")
     print("re ingestion after expiry:", "stored" if again.stored else "blocked")
+    print("export manifest final counts:",
+          json.dumps(store.export_manifest()["counts"], sort_keys=True))
     print("audit:", json.dumps(store.audit()))
     return 0
 
