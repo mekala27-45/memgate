@@ -223,3 +223,13 @@ and bytes only, never fact values.
 
 Limits: record bytes measure the serialized snapshot row, which can
 differ from the store file layout after compaction.
+
+## Tag report
+
+Tags slice memory by project, person, or topic until near duplicates
+and one off labels stop slicing anything. The tag report counts usage,
+untagged share, cooccurring pairs, and singleton tags that are
+usually typos or abandoned labels. Fact values never appear.
+
+Limits: the report counts labels as written. It does not merge near
+duplicate tags, because that merge is a user decision.

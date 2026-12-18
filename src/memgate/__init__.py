@@ -21,6 +21,7 @@ from .store import (
     normalize,
     verify_consent_receipts,
 )
+from .tag_report import TagReport, tag_report
 
 __all__ = [
     "AuditFinding",
@@ -39,6 +40,7 @@ __all__ = [
     "ScopeBalanceReport",
     "Receipt",
     "ScopeQuota",
+    "TagReport",
     "UnknownFact",
     "audit_records",
     "audit_store",
@@ -46,6 +48,7 @@ __all__ = [
     "lineage_report",
     "normalize",
     "scope_balance_report",
+    "tag_report",
     "verify_consent_receipts",
 ]
 __version__ = "0.1.0"
