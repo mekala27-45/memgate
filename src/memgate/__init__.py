@@ -1,3 +1,4 @@
+from .expiry_forecast import ExpiringRecord, ExpiryForecast, forecast_expiry
 from .recall_audit import (
     AuditFinding,
     RecallAuditReport,
@@ -25,6 +26,8 @@ __all__ = [
     "CONSENT_GENESIS_HASH",
     "BlockedByTombstone",
     "DuplicateFact",
+    "ExpiringRecord",
+    "ExpiryForecast",
     "MemgateError",
     "MemoryStore",
     "QuotaExceeded",
@@ -34,6 +37,7 @@ __all__ = [
     "UnknownFact",
     "audit_records",
     "audit_store",
+    "forecast_expiry",
     "normalize",
     "verify_consent_receipts",
 ]

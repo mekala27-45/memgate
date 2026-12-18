@@ -189,3 +189,15 @@ The audit log records event type and count only. No values, no subjects. Error m
 - `tests/test_memgate.py` — 86 tests, including saved byte scans after incognito, forget, and retention expiry, per scope hold expiry and release cases, load time purge of a file saved before a retention bound, manifest reconciliation, value free scans, scope relativity, consent chain tamper, reorder, deletion, and truncation cases, scope quota fact and byte enforcement, rejection receipts, quota reports, and save and load round trips
 
 See ARCHITECTURE.md for the design and SECURITY.md for the threat model.
+
+## Expiry forecast
+
+Retention expiry is quiet by design. The expiry forecast reads record
+dicts and buckets them as already expired, expiring within each
+horizon, carrying no expiry, or carrying a malformed expiry value.
+Counts split by scope. Soonest entries carry record id, scope, and
+expiry time only, never fact values, so the forecast can be shared
+with the people whose memory is about to thin out.
+
+Limits: the forecast reads the snapshot it is given. Records withheld
+from that snapshot are not counted.
