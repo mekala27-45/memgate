@@ -1,4 +1,5 @@
 from .expiry_forecast import ExpiringRecord, ExpiryForecast, forecast_expiry
+from .lineage_report import LineageReport, lineage_report
 from .recall_audit import (
     AuditFinding,
     RecallAuditReport,
@@ -28,6 +29,7 @@ __all__ = [
     "DuplicateFact",
     "ExpiringRecord",
     "ExpiryForecast",
+    "LineageReport",
     "MemgateError",
     "MemoryStore",
     "QuotaExceeded",
@@ -38,6 +40,7 @@ __all__ = [
     "audit_records",
     "audit_store",
     "forecast_expiry",
+    "lineage_report",
     "normalize",
     "verify_consent_receipts",
 ]

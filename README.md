@@ -201,3 +201,14 @@ with the people whose memory is about to thin out.
 
 Limits: the forecast reads the snapshot it is given. Records withheld
 from that snapshot are not counted.
+
+## Lineage report
+
+Forget cascades through derived lineage, so the shape of that lineage
+decides how much one forget call removes. The lineage report maps
+roots, depth per record, descendant counts, widest fan out, dangling
+parents, and cycle members over plain record dicts. Output carries
+ids and counts only, never fact values.
+
+Limits: the report reads the snapshot it is given. Parents withheld
+from that snapshot read as dangling.
