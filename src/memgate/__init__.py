@@ -10,6 +10,7 @@ from .recall_audit import (
 )
 from .record_age import RecordAgeReport, record_age_report
 from .scope_balance import ScopeBalance, ScopeBalanceReport, scope_balance_report
+from .scope_growth import ScopeGrowth, ScopeGrowthReport, scope_growth_report
 from .store import (
     CONSENT_DECISIONS,
     CONSENT_GENESIS_HASH,
@@ -43,6 +44,8 @@ __all__ = [
     "QuotaExceeded",
     "RecallAuditReport",
     "ScopeBalance",
+    "ScopeGrowth",
+    "ScopeGrowthReport",
     "ScopeBalanceReport",
     "Receipt",
     "RecordAgeReport",
@@ -58,6 +61,7 @@ __all__ = [
     "lineage_report",
     "normalize",
     "scope_balance_report",
+    "scope_growth_report",
     "tag_report",
     "verify_consent_receipts",
 ]
