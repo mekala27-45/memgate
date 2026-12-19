@@ -262,3 +262,12 @@ Undated records count apart, never as new.
 
 Limits: age alone never deletes. Expiry forecasting owns the
 deletion decision.
+
+## Scope growth
+
+Quota headroom says a scope is near its cap. Growth says when it
+gets there: recent daily writes by scope and projected days to
+quota where a quota is supplied.
+
+Limits: projection is linear on the recent window. A burst import
+reads as growth until the window passes it.
