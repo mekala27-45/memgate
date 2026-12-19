@@ -243,3 +243,13 @@ and labels only, never fact values.
 
 Limits: the summary reads receipts as recorded. It cannot tell a
 correct withhold from an overcautious one.
+
+## Duplicate facts
+
+Memory written by several callers accumulates the same fact in
+several scopes, and recall treats repetition as importance.
+Duplicate facts group records by normalized text and name duplicate
+groups, scopes, and duplicate share. Fact values never appear.
+
+Limits: matching is normalized exact text. Paraphrases of one fact
+stay in separate groups.
