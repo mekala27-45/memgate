@@ -8,6 +8,7 @@ from .recall_audit import (
     audit_records,
     audit_store,
 )
+from .record_age import RecordAgeReport, record_age_report
 from .scope_balance import ScopeBalance, ScopeBalanceReport, scope_balance_report
 from .store import (
     CONSENT_DECISIONS,
@@ -44,12 +45,14 @@ __all__ = [
     "ScopeBalance",
     "ScopeBalanceReport",
     "Receipt",
+    "RecordAgeReport",
     "ScopeQuota",
     "TagReport",
     "UnknownFact",
     "audit_records",
     "consent_summary",
     "duplicate_fact_report",
+    "record_age_report",
     "audit_store",
     "forecast_expiry",
     "lineage_report",

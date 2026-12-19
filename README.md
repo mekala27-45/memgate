@@ -253,3 +253,12 @@ groups, scopes, and duplicate share. Fact values never appear.
 
 Limits: matching is normalized exact text. Paraphrases of one fact
 stay in separate groups.
+
+## Record age
+
+Memory that never expires becomes a museum. Record age reports
+median age, share past a retention window, and age by scope.
+Undated records count apart, never as new.
+
+Limits: age alone never deletes. Expiry forecasting owns the
+deletion decision.
