@@ -274,9 +274,26 @@ reads as growth until the window passes it.
 
 ## Export summary
 
-Export is the moment memory leaves the store. Export summary shows
-how often that happens, which scopes leave, and how many records
-each export carried. Counts and labels only.
+Pass one manifest per full export to count visible records by scope. The
+summary also reports the largest export, mean size and number of undated
+exports. Withheld facts stay out of the totals.
 
-Limits: manifests are read as recorded. An unrecorded export is
-invisible here.
+```python
+from memgate import MemoryStore, export_summary
+
+store = MemoryStore()
+store.remember("trip", "city", "Lisbon")
+document = store.export(scope="travel")
+report = export_summary([document["manifest"]])
+assert report.by_scope == {"travel": 1}
+```
+
+The summary accepts a full export document or its version 1 manifest.
+It reads `counts.visible`, `scope` and `generated_at` without inspecting
+the facts. Flat rows can use `records` or `count` and an optional
+`exported_at` or `at`. Missing or invalid counts raise `ValueError`.
+
+Each input row counts once. Leave out standalone `export_manifest()`
+calls. Their visible counts describe what could be exported. To distinguish
+full exports from audits, check the consent receipt outcome (`exported`
+or `manifest_exported`).
