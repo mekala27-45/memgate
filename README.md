@@ -192,15 +192,26 @@ See ARCHITECTURE.md for the design and SECURITY.md for the threat model.
 
 ## Expiry forecast
 
-Retention expiry is quiet by design. The expiry forecast reads record
-dicts and buckets them as already expired, expiring within each
-horizon, carrying no expiry, or carrying a malformed expiry value.
-Counts split by scope. Soonest entries carry record id, scope, and
-expiry time only, never fact values, so the forecast can be shared
-with the people whose memory is about to thin out.
+When a source expires, the store also removes every fact derived from
+it. The forecast uses the earliest deadline along each record's ancestry.
+A summary with two sources counts once, even when both expire together.
 
-Limits: the forecast reads the snapshot it is given. Records withheld
-from that snapshot are not counted.
+```python
+from memgate import MemoryStore, forecast_expiry
+
+store = MemoryStore(clock=lambda: 0)
+source = store.remember("trip", "city", "Lisbon", expires_at=86400)
+store.remember("trip", "plan", "Visit the waterfront", derived_from=(source.fact_id,))
+report = forecast_expiry(store.list_facts(), now=0)
+assert report.within_horizon[1.0] == 2
+```
+
+The manifest describes explicit expiry settings. The forecast predicts
+removals in the supplied snapshot and groups them by each record's own
+scope. Missing parents supply no deadline. A malformed expiry stays in
+its own bucket. Ambiguous parent IDs or invalid links raise `ValueError`.
+Upcoming entries show only record IDs, scopes, effective deadlines and
+time remaining. Forecasting leaves the records unchanged.
 
 ## Lineage report
 

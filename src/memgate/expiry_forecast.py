@@ -99,6 +99,65 @@ def _scope_label(record: Mapping) -> str:
     return "unattributed"
 
 
+def _effective_expiries(snapshot: list[Mapping]) -> tuple[dict[int, float], set[int]]:
+    """A fact disappears when it or any ancestor reaches its deadline."""
+    sources: list[tuple[float, int]] = []
+    malformed: set[int] = set()
+    children: dict[str, list[int]] = {}
+    ids: dict[int, str] = {}
+    seen: set[str] = set()
+    duplicates: set[str] = set()
+    for index, record in enumerate(snapshot):
+        if not isinstance(record, Mapping):
+            raise ValueError("forecast records must be mappings")
+        record_id = record.get("id")
+        if isinstance(record_id, str) and record_id.strip():
+            if record_id in seen:
+                duplicates.add(record_id)
+            seen.add(record_id)
+            ids[index] = record_id
+        parents = record.get("derived_from", ())
+        if not isinstance(parents, list | tuple):
+            raise ValueError("derived_from must be a list or tuple of record IDs")
+        for parent in parents:
+            if not isinstance(parent, str) or not parent.strip():
+                raise ValueError("derived_from must contain nonempty record IDs")
+            children.setdefault(parent, []).append(index)
+
+        value = record.get("expires_at")
+        if value is None:
+            continue
+        if not isinstance(value, int | float) or isinstance(value, bool):
+            malformed.add(index)
+            continue
+        try:
+            deadline = float(value)
+        except OverflowError:
+            malformed.add(index)
+            continue
+        if math.isfinite(deadline):
+            sources.append((deadline, index))
+        else:
+            malformed.add(index)
+
+    if not duplicates.isdisjoint(children):
+        raise ValueError("a referenced parent ID occurs more than once")
+
+    # Earliest first means every reachable record is settled once. This also
+    # handles diamonds, cycles and snapshots in reverse chronological order.
+    deadlines: dict[int, float] = {}
+    for deadline, root in sorted(sources):
+        stack = [root]
+        while stack:
+            current = stack.pop()
+            if current in deadlines:
+                continue
+            deadlines[current] = deadline
+            if current in ids:
+                stack.extend(children.get(ids[current], ()))
+    return deadlines, malformed
+
+
 def forecast_expiry(
     records: Iterable[Mapping],
     *,
@@ -106,7 +165,7 @@ def forecast_expiry(
     horizons_days: Iterable[float] = DEFAULT_HORIZONS_DAYS,
     soonest_limit: int = 10,
 ) -> ExpiryForecast:
-    """Bucket records by time to expiry without reading their values."""
+    """Forecast removals, including derived facts, without reading their values."""
     moment = time.time() if now is None else float(now)
     if not math.isfinite(moment):
         raise ValueError("now must be finite")
@@ -117,33 +176,27 @@ def forecast_expiry(
         raise ValueError("soonest_limit must not be negative")
 
     snapshot = list(records)
+    deadlines, invalid = _effective_expiries(snapshot)
     expired = no_expiry = malformed = 0
     within = {horizon: 0 for horizon in horizons}
     by_scope: dict[str, dict[str, int]] = {}
     upcoming: list[ExpiringRecord] = []
 
     for index, record in enumerate(snapshot):
-        if not isinstance(record, Mapping):
-            raise ValueError("forecast records must be mappings")
         scope = _scope_label(record)
         bucket = by_scope.setdefault(
             scope, {"total": 0, "expired": 0, "no_expiry": 0, "malformed": 0, "upcoming": 0}
         )
         bucket["total"] += 1
-        expires_at = record.get("expires_at")
-        if expires_at is None:
-            no_expiry += 1
-            bucket["no_expiry"] += 1
-            continue
-        if (
-            isinstance(expires_at, bool)
-            or not isinstance(expires_at, (int, float))
-            or not math.isfinite(float(expires_at))
-        ):
+        if index in invalid:
             malformed += 1
             bucket["malformed"] += 1
             continue
-        expiry = float(expires_at)
+        expiry = deadlines.get(index)
+        if expiry is None:
+            no_expiry += 1
+            bucket["no_expiry"] += 1
+            continue
         if expiry <= moment:
             expired += 1
             bucket["expired"] += 1
