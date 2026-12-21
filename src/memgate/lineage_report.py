@@ -66,6 +66,44 @@ class LineageReport:
         return "\n".join(lines) + "\n"
 
 
+def _components(
+    parents: dict[str, tuple[str, ...]], children: dict[str, list[str]]
+) -> list[list[str]]:
+    """Strongly connected groups in parent-first order (iterative Kosaraju)."""
+    # On the way out of each subtree, remember its finish order. Neither
+    # traversal uses the Python call stack, including on a long reversed chain.
+    finished: list[str] = []
+    seen: set[str] = set()
+    for start in children:
+        if start in seen:
+            continue
+        stack = [(start, False)]
+        while stack:
+            node, leaving = stack.pop()
+            if leaving:
+                finished.append(node)
+            elif node not in seen:
+                seen.add(node)
+                stack.append((node, True))
+                stack.extend((child, False) for child in children[node] if child not in seen)
+
+    # Walk the reversed edges. Only records in this snapshot can be visited.
+    groups: list[list[str]] = []
+    remaining = set(children)
+    for start in reversed(finished):
+        if start not in remaining:
+            continue
+        group = [start]
+        remaining.remove(start)
+        for node in group:
+            for parent in parents[node]:
+                if parent in remaining:
+                    remaining.remove(parent)
+                    group.append(parent)
+        groups.append(group)
+    return groups
+
+
 def lineage_report(records: Iterable[Mapping]) -> LineageReport:
     """Map derivation depth, fan out, dangling parents, and cycles."""
     parents_by_id: dict[str, tuple[str, ...]] = {}
@@ -96,8 +134,22 @@ def lineage_report(records: Iterable[Mapping]) -> LineageReport:
             if parent in children:
                 children[parent].append(record_id)
 
-    # Descendant counts with cycle protection: walk each subtree once
-    # per root of the walk, tracking visited ids.
+    groups = _components(parents_by_id, children)
+    depth: dict[str, int] = {}
+    cycle_members: set[str] = set()
+    for group in groups:
+        node = group[0]
+        if len(group) > 1 or node in parents_by_id[node]:
+            # A cycle has no finite longest path. Keep its existing zero
+            # sentinel and use that same depth for downstream calculations.
+            cycle_members.update(group)
+            depth.update(dict.fromkeys(group, 0))
+        else:
+            depth[node] = 1 + max(
+                (depth[p] for p in parents_by_id[node] if p in known), default=-1
+            )
+
+    # Multiple branches can converge. Count each reachable record only once.
     def descendants(start: str) -> int:
         seen: set[str] = set()
         stack = list(children[start])
@@ -109,30 +161,16 @@ def lineage_report(records: Iterable[Mapping]) -> LineageReport:
             stack.extend(children[current])
         return len(seen)
 
-    children_by_id = {record_id: descendants(record_id) for record_id in parents_by_id}
-
-    depth: dict[str, int] = {}
-    cycle_members: set[str] = set()
-
-    def depth_of(record_id: str, trail: tuple[str, ...]) -> int:
-        if record_id in depth:
-            return depth[record_id]
-        if record_id in trail:
-            cycle_members.update(trail[trail.index(record_id):])
-            return 0
-        parents = [p for p in parents_by_id[record_id] if p in known]
-        if not parents:
-            depth[record_id] = 0
-            return 0
-        value = 1 + max(depth_of(parent, (*trail, record_id)) for parent in parents)
-        if record_id not in cycle_members:
-            depth[record_id] = value
-        return value
-
-    for record_id in parents_by_id:
-        depth_of(record_id, ())
-    for member in cycle_members:
-        depth.setdefault(member, 0)
+    children_by_id: dict[str, int] = {}
+    for group in reversed(groups):
+        node = group[0]
+        if node not in cycle_members and len(children[node]) == 1:
+            # Reuse the child's count instead of walking every suffix of a chain.
+            count = 1 + children_by_id[children[node][0]]
+        else:
+            count = descendants(node)
+        # Members of a cycle reach the same set, each excluding itself.
+        children_by_id.update(dict.fromkeys(group, count))
 
     roots = tuple(sorted(
         record_id for record_id, parents in parents_by_id.items()
