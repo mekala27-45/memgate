@@ -5,6 +5,7 @@ import json
 import sys
 
 from .evaluate import evaluate, format_report
+from .forecast_cli import ForecastInputError, read_forecast, render_forecast
 from .store import BlockedByTombstone, MemoryStore, QuotaExceeded
 
 
@@ -68,12 +69,33 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="memgate")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("demo")
+    forecast = sub.add_parser("forecast", help="Count upcoming expiries in a full export")
+    forecast.add_argument("path", help="JSON from MemoryStore.export() (up to 8 MiB)")
+    forecast.add_argument(
+        "--now", metavar="UNIX_SECONDS",
+        help="Forecast at this time, defaulting to the export's generation time",
+    )
+    forecast.add_argument("--json", action="store_true", help="Print aggregate counts as JSON")
     ev = sub.add_parser("evaluate")
     ev.add_argument("--cases", type=int, default=25)
     ev.add_argument("--json", action="store_true")
-    args = parser.parse_args(argv)
+    args, extra = parser.parse_known_args(argv)
+    if extra:
+        parser.error("unexpected arguments")
     if args.command == "demo":
         return demo()
+    if args.command == "forecast":
+        try:
+            report = read_forecast(args.path, args.now)
+        except ForecastInputError as exc:
+            forecast.error(str(exc))
+        except OSError:
+            forecast.error("cannot read the export file")
+        except (ValueError, OverflowError, RecursionError):
+            # Never echo file paths, parser exceptions, or input fields.
+            forecast.error("invalid export data, expected UTF-8 JSON with finite timestamps")
+        print(render_forecast(report, args.json))
+        return 0
     report = evaluate(cases=args.cases)
     print(json.dumps(report, indent=2) if args.json else format_report(report))
     return 0

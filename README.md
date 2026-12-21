@@ -185,7 +185,7 @@ The audit log records event type and count only. No values, no subjects. Error m
 
 - `src/memgate/store.py` — the store, controls, gated reads, export manifest, consent receipt chain, scope quotas, persistence
 - `src/memgate/evaluate.py` — three store control versus utility evaluation
-- `src/memgate/cli.py` — demo and evaluate commands
+- `src/memgate/cli.py` runs the demo, evaluation and expiry forecast commands
 - `tests/test_memgate.py` — 86 tests, including saved byte scans after incognito, forget, and retention expiry, per scope hold expiry and release cases, load time purge of a file saved before a retention bound, manifest reconciliation, value free scans, scope relativity, consent chain tamper, reorder, deletion, and truncation cases, scope quota fact and byte enforcement, rejection receipts, quota reports, and save and load round trips
 
 See ARCHITECTURE.md for the design and SECURITY.md for the threat model.
@@ -212,6 +212,28 @@ scope. Missing parents supply no deadline. A malformed expiry stays in
 its own bucket. Ambiguous parent IDs or invalid links raise `ValueError`.
 Upcoming entries show only record IDs, scopes, effective deadlines and
 time remaining. Forecasting leaves the records unchanged.
+
+### Check a saved export from the terminal
+
+Save the full result of `store.export()` as JSON in a private directory.
+The export contains the visible fact values. The command reads the file
+locally and prints only the forecast time and aggregate counts. It does
+not change the export or the store.
+
+```bash
+PYTHONPATH=src python3 -m memgate forecast export.json
+PYTHONPATH=src python3 -m memgate forecast export.json --now 1893456000 --json
+```
+
+The default clock is the export's `generated_at` time. Use `--now` with
+Unix seconds at or after that time to replay a later cutoff. A deadline
+at the cutoff counts as expired. The `within_days` counts are cumulative
+over the next 1, 7 and 30 days. They exclude facts already expired and
+include dependents. Facts withheld from this export are outside the totals.
+
+Use a UTF-8 version 1 export up to 8 MiB. A standalone manifest, a saved
+store, mismatched visible counts, invalid deadlines or incomplete lineage
+produce exit code 2 and no report.
 
 ## Lineage report
 
