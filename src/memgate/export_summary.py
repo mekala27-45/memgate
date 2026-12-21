@@ -1,13 +1,4 @@
-"""Export summary over memory export manifests.
-
-Export is the moment memory leaves the store. A summary over export
-manifests shows how often that happens, which scopes leave, and how
-many records each export carried, so data movement is reviewed from
-records instead of memory.
-
-Manifests are counts and labels only. Fact values never belong in an
-export summary.
-"""
+"""Summarize exported records by scope without reading fact values."""
 
 from __future__ import annotations
 
@@ -51,28 +42,52 @@ class ExportSummary:
         )
 
 
+def _export_fields(row: Mapping[str, Any]) -> tuple[str, int, bool]:
+    if not isinstance(row, Mapping):
+        raise ValueError("manifests must be mappings")
+    manifest = row.get("manifest", row)
+    if not isinstance(manifest, Mapping):
+        raise ValueError("expected a manifest mapping inside the export")
+    if "counts" in manifest or "manifest_version" in manifest:
+        version = manifest.get("manifest_version", 1)
+        if type(version) is not int or version != 1:
+            raise ValueError("unsupported manifest version")
+        counts = manifest.get("counts")
+        if not isinstance(counts, Mapping):
+            raise ValueError("expected a counts mapping in the manifest")
+        # Stored includes withheld facts. Only visible facts enter the export.
+        count = counts.get("visible")
+        timestamp = manifest.get("generated_at")
+    else:
+        count = manifest.get("records", manifest.get("count"))
+        timestamp = manifest.get("exported_at", manifest.get("at"))
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        raise ValueError("manifest records must be a nonnegative integer")
+    scope = manifest.get("scope")
+    label = scope.strip() if isinstance(scope, str) and scope.strip() else "default"
+    return label, count, timestamp is None
+
+
 def export_summary(
     manifests: Iterable[Mapping[str, Any]],
 ) -> ExportSummary:
-    """Fold export manifests into movement measures."""
+    """Count each supplied export once. Use only manifests from full exports.
+
+    A standalone audit manifest has the same visible count, even when no
+    facts were sent. The manifest alone cannot distinguish the two cases.
+    """
     by_scope: dict[str, int] = {}
     exports = 0
     records = 0
     largest = 0
     undated = 0
-    for manifest in manifests:
-        if not isinstance(manifest, Mapping):
-            raise ValueError("manifests must be mappings")
+    for row in manifests:
+        label, count, missing_date = _export_fields(row)
         exports += 1
-        count = manifest.get("records", manifest.get("count", 0))
-        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-            raise ValueError("manifest records must be a non negative integer")
         records += count
         largest = max(largest, count)
-        scope = manifest.get("scope")
-        label = scope.strip() if isinstance(scope, str) and scope.strip() else "default"
         by_scope[label] = by_scope.get(label, 0) + count
-        if manifest.get("exported_at", manifest.get("at")) is None:
+        if missing_date:
             undated += 1
     return ExportSummary(
         exports=exports,
