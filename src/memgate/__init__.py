@@ -1,6 +1,7 @@
 from .consent_summary import ConsentSummary, consent_summary
 from .duplicate_facts import DuplicateFactReport, DuplicateGroup, duplicate_fact_report
 from .expiry_forecast import ExpiringRecord, ExpiryForecast, forecast_expiry
+from .export_summary import ExportSummary, export_summary
 from .lineage_report import LineageReport, lineage_report
 from .recall_audit import (
     AuditFinding,
@@ -38,6 +39,7 @@ __all__ = [
     "DuplicateFact",
     "ExpiringRecord",
     "ExpiryForecast",
+    "ExportSummary",
     "LineageReport",
     "MemgateError",
     "MemoryStore",
@@ -55,6 +57,7 @@ __all__ = [
     "audit_records",
     "consent_summary",
     "duplicate_fact_report",
+    "export_summary",
     "record_age_report",
     "audit_store",
     "forecast_expiry",

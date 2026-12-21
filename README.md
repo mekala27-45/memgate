@@ -271,3 +271,12 @@ quota where a quota is supplied.
 
 Limits: projection is linear on the recent window. A burst import
 reads as growth until the window passes it.
+
+## Export summary
+
+Export is the moment memory leaves the store. Export summary shows
+how often that happens, which scopes leave, and how many records
+each export carried. Counts and labels only.
+
+Limits: manifests are read as recorded. An unrecorded export is
+invisible here.
