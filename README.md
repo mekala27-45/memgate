@@ -248,6 +248,13 @@ roots, depth per record, descendant counts, widest fan out, dangling
 parents, and cycle members over plain record dicts. Output carries
 ids and counts only, never fact values.
 
+Records may appear in any order. A root has depth zero. Each other
+record is one level below its deepest known parent. The report marks
+cycle members separately and assigns them depth zero because a cycle
+has no finite longest path. A child of a cycle member starts at depth
+one unless another parent is deeper. A forget cascade counts a shared
+descendant only once, even when several paths reach it.
+
 Limits: the report reads the snapshot it is given. Parents withheld
 from that snapshot read as dangling.
 
