@@ -225,7 +225,12 @@ PYTHONPATH=src python3 -m memgate forecast export.json
 PYTHONPATH=src python3 -m memgate forecast export.json --now 1893456000 --json
 ```
 
-The default clock is the export's `generated_at` time. Use `--now` with
+A full export and a manifest-only export each capture one `generated_at`
+time under the store lock. Expiry, timed holds, dependent visibility and
+the deadline buckets all use that instant. The next export checks the
+clock again. Consent receipts record when each decision was logged.
+
+The default forecast time is the export's `generated_at`. Use `--now` with
 Unix seconds at or after that time to replay a later cutoff. A deadline
 at the cutoff counts as expired. The `within_days` counts are cumulative
 over the next 1, 7 and 30 days. They exclude facts already expired and

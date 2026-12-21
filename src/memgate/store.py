@@ -504,8 +504,9 @@ class MemoryStore:
             frontier = nxt
         return result
 
-    def _hidden_ids(self, scope: str | None) -> set[str]:
-        now = self._clock()
+    def _hidden_ids(self, scope: str | None, *, now: float | None = None) -> set[str]:
+        if now is None:
+            now = self._clock()
         roots = {
             fact_id
             for fact_id, hold in self._holds.items()
@@ -518,7 +519,7 @@ class MemoryStore:
         return [f for f in sorted(self._facts.values(), key=lambda f: f.seq)
                 if f.id not in hidden]
 
-    def _purge_expired(self) -> int:
+    def _purge_expired(self, *, now: float | None = None) -> int:
         """Remove every due fact and its dependents. Returns removed count.
 
         Runs at the start of every public operation, so no read channel can
@@ -528,7 +529,8 @@ class MemoryStore:
         or in an older saved file, and the next operation removes it before
         anything is read or written. No tombstone is written.
         """
-        now = self._clock()
+        if now is None:
+            now = self._clock()
         roots = {
             f.id for f in self._facts.values()
             if f.expires_at is not None and now >= f.expires_at
@@ -889,7 +891,14 @@ class MemoryStore:
             return "within_30d"
         return "beyond_30d"
 
-    def _manifest(self, scope: str | None, hidden: set[str]) -> dict:
+    def _export_snapshot(self, scope: str | None) -> tuple[set[str], dict]:
+        """Caller holds the lock. All inclusion decisions refer to generated_at."""
+        now = self._clock()
+        self._purge_expired(now=now)
+        hidden = self._hidden_ids(scope, now=now)
+        return hidden, self._manifest(scope, hidden, now)
+
+    def _manifest(self, scope: str | None, hidden: set[str], now: float) -> dict:
         """Value free audit summary. Caller holds the lock and has purged.
 
         No subject, predicate, value, tag, fact id, tombstone hash, or salt
@@ -897,7 +906,6 @@ class MemoryStore:
         hold applies to is the audit question. A scope name is a caller
         chosen label, so callers should not put restricted content in one.
         """
-        now = self._clock()
         visible = [f for f in self._facts.values() if f.id not in hidden]
         withheld = [f for f in self._facts.values() if f.id in hidden]
         direct = {
@@ -989,8 +997,7 @@ class MemoryStore:
         expired_total instead of stored. The export itself is receipted
         after the manifest is built, so the manifest shape is unchanged."""
         with self._lock:
-            self._purge_expired()
-            manifest = self._manifest(scope, self._hidden_ids(scope))
+            _, manifest = self._export_snapshot(scope)
             counts = manifest["counts"]
             self._append_consent_receipt(
                 "export", "manifest_exported", 0, scope=scope,
@@ -1009,12 +1016,10 @@ class MemoryStore:
         itself is receipted after the document is built, so the export
         shape is unchanged and no receipt crosses inside it."""
         with self._lock:
-            self._purge_expired()
-            hidden = self._hidden_ids(scope)
+            hidden, manifest = self._export_snapshot(scope)
             visible = [f for f in sorted(self._facts.values(),
                                          key=lambda f: f.seq)
                        if f.id not in hidden]
-            manifest = self._manifest(scope, hidden)
             self._append_consent_receipt(
                 "export", "exported", len(visible), scope=scope,
                 detail={"visible": len(visible),
