@@ -342,3 +342,12 @@ Each input row counts once. Leave out standalone `export_manifest()`
 calls. Their visible counts describe what could be exported. To distinguish
 full exports from audits, check the consent receipt outcome (`exported`
 or `manifest_exported`).
+
+## Tombstones
+
+Forgetting leaves tombstones so deleted facts stay deleted.
+Tombstone report folds them by scope and age and names the share
+past a retention window where compaction review is due.
+
+Limits: compaction stays a policy decision. The report sizes the
+pile and dates it.
