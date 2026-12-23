@@ -81,6 +81,12 @@ different contexts, and records missing provenance fields. Matching
 uses the same normalization as the store, so recased and punctuated
 variants count.
 
+Supply search results or a complete JSON export in `surfaces`. The audit
+decodes a serialized document once, including escaped Unicode and tabs.
+It checks each field, tag and JSON key separately, including repeated
+keys. A phrase split between two fields does not count as a match.
+Plain text and malformed JSON are scanned as written.
+
 ```python
 from memgate import audit_store
 
