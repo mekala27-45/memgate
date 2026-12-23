@@ -3,9 +3,12 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from contextlib import nullcontext
+from pathlib import Path
 
 from .evaluate import evaluate, format_report
 from .forecast_cli import ForecastInputError, read_forecast, render_forecast
+from .recall_cli import RecallInputError, render_recall_mix
 from .store import BlockedByTombstone, MemoryStore, QuotaExceeded
 
 
@@ -66,9 +69,20 @@ def demo() -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="memgate")
+    parser = argparse.ArgumentParser(prog="memgate", exit_on_error=False)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("demo")
+    mix = sub.add_parser(
+        "recall-mix",
+        help="Count outcomes from recall events in JSON Lines",
+        allow_abbrev=False,
+        exit_on_error=False,
+    )
+    mix.add_argument("path", help="UTF-8 JSON Lines file or - for stdin (1 MiB per line)")
+    mix.add_argument("--json", action="store_true", help="Print aggregate counts as JSON")
+    mix.add_argument(
+        "--by-scope", action="store_true", help="Include counts by named scope in JSON"
+    )
     forecast = sub.add_parser("forecast", help="Count upcoming expiries in a full export")
     forecast.add_argument("path", help="JSON from MemoryStore.export() (up to 8 MiB)")
     forecast.add_argument(
@@ -79,11 +93,30 @@ def main(argv: list[str] | None = None) -> int:
     ev = sub.add_parser("evaluate")
     ev.add_argument("--cases", type=int, default=25)
     ev.add_argument("--json", action="store_true")
-    args, extra = parser.parse_known_args(argv)
+    try:
+        args, extra = parser.parse_known_args(argv)
+    except argparse.ArgumentError:
+        # A malformed switch can carry an input value in the parser message.
+        parser.error("invalid arguments")
     if extra:
         parser.error("unexpected arguments")
     if args.command == "demo":
         return demo()
+    if args.command == "recall-mix":
+        if args.by_scope and not args.json:
+            mix.error("--by-scope requires --json")
+        try:
+            source = (
+                nullcontext(sys.stdin.buffer) if args.path == "-" else Path(args.path).open("rb")
+            )
+            with source as stream:
+                output = render_recall_mix(stream, as_json=args.json, by_scope=args.by_scope)
+        except RecallInputError as exc:
+            mix.error(str(exc))
+        except OSError:
+            mix.error("cannot read recall events")
+        print(output)
+        return 0
     if args.command == "forecast":
         try:
             report = read_forecast(args.path, args.now)
