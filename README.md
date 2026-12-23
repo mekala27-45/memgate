@@ -28,6 +28,30 @@ is unchanged. Expiry checks still scan the store to find due roots.
 - **Active hold scopes.** One entry per scope with entry, indefinite, and timed counts and the next hold expiry. Lapsed holds drop out. An every scope hold reports a null scope.
 - **Retention expiry buckets**, split visible and withheld: unbounded, within 1 hour, 1 day, 7 days, 30 days, and beyond 30 days, relative to generation time. A fact that came due since the last operation is purged before the manifest is built, so it lands in `expired_total` instead of stored.
 
+### When will a derived fact disappear?
+
+`expiry_buckets` and `counts.retention_bounded` describe deadlines written
+directly on facts. Pass `include_removal_buckets=True` to `export_manifest`
+or `export` to also count the earliest deadline across each fact and all
+its parents. This adds `removal_buckets` to the manifest. It leaves the
+default export, stored deadlines and enforcement rules unchanged.
+
+```python
+from memgate import MemoryStore
+
+store = MemoryStore(clock=lambda: 100)
+source = store.remember("trip", "city", "Oslo", expires_at=3700)
+store.remember("trip", "plan", "museum", derived_from=[source.fact_id])
+manifest = store.export_manifest(include_removal_buckets=True)
+assert manifest["expiry_buckets"]["visible"]["within_1h"] == 1
+assert manifest["removal_buckets"]["visible"]["within_1h"] == 2
+```
+
+The two histograms use the same cutoff and the same visible and withheld
+groups. Each fact occupies one bucket, even when two parents lead to it.
+Hold expiration changes visibility and does not remove a fact. These
+counts assume no later changes to the store.
+
 No subject, predicate, value, tag, fact id, tombstone hash, or salt appears in the manifest. Hold scope names do appear, because which scope a hold applies to is the audit question, so a scope name should stay a plain label. Counts are still metadata: they reveal how much is being withheld and when holds and retention bounds come due. An export recipient has to be trusted with quantities even though no restricted content crosses.
 
 ## Consent receipt chain

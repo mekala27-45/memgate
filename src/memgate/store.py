@@ -57,6 +57,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ._retention import removal_deadlines
+
 
 class MemgateError(Exception):
     """Base error. Messages never carry fact values."""
@@ -917,14 +919,15 @@ class MemoryStore:
             return "within_30d"
         return "beyond_30d"
 
-    def _export_snapshot(self, scope: str | None) -> tuple[set[str], dict]:
+    def _export_snapshot(self, scope: str | None, include_removal_buckets: bool) -> tuple[set[str], dict]:
         """Caller holds the lock. All inclusion decisions refer to generated_at."""
         now = self._clock()
         self._purge_expired(now=now)
         hidden = self._hidden_ids(scope, now=now)
-        return hidden, self._manifest(scope, hidden, now)
+        return hidden, self._manifest(scope, hidden, now, include_removal_buckets)
 
-    def _manifest(self, scope: str | None, hidden: set[str], now: float) -> dict:
+    def _manifest(self, scope: str | None, hidden: set[str], now: float,
+                  include_removal_buckets: bool) -> dict:
         """Value free audit summary. Caller holds the lock and has purged.
 
         No subject, predicate, value, tag, fact id, tombstone hash, or salt
@@ -955,12 +958,13 @@ class MemoryStore:
                 counts[depths[fact.id]] = counts.get(depths[fact.id], 0) + 1
             return {str(d): counts[d] for d in sorted(counts)}
 
-        def buckets(facts: list[Fact]) -> dict[str, int]:
+        def buckets(facts: list[Fact], deadlines: dict[str, float] | None = None) -> dict[str, int]:
             counts = {name: 0 for name in (
                 "unbounded", "within_1h", "within_1d", "within_7d",
                 "within_30d", "beyond_30d")}
             for fact in facts:
-                counts[self._expiry_bucket(fact.expires_at, now)] += 1
+                deadline = fact.expires_at if deadlines is None else deadlines.get(fact.id)
+                counts[self._expiry_bucket(deadline, now)] += 1
             return counts
 
         hold_scopes: dict[str | None, dict] = {}
@@ -984,7 +988,7 @@ class MemoryStore:
         def audit_total(event: str) -> int:
             return sum(e["count"] for e in self._audit if e["event"] == event)
 
-        return {
+        manifest = {
             "manifest_version": 1,
             "scope": scope,
             "generated_at": now,
@@ -1016,14 +1020,28 @@ class MemoryStore:
             },
         }
 
-    def export_manifest(self, scope: str | None = None) -> dict:
+        if include_removal_buckets:
+            # A visible parent's expiry can remove a withheld child. Propagate
+            # over the whole store before splitting the counts by visibility.
+            deadlines = removal_deadlines(
+                ((f.expires_at, f.id) for f in self._facts.values() if f.expires_at is not None),
+                lambda key: self._children.get(key, ()),
+            )
+            manifest["removal_buckets"] = {
+                "visible": buckets(visible, deadlines),
+                "withheld": buckets(withheld, deadlines),
+            }
+        return manifest
+
+    def export_manifest(self, scope: str | None = None, *, include_removal_buckets: bool = False) -> dict:
         """The manifest on its own, for an auditor who should not receive
         even the visible facts. Expired facts are purged first, so a fact
         that came due since the last operation is counted under
         expired_total instead of stored. The export itself is receipted
-        after the manifest is built, so the manifest shape is unchanged."""
+        after the manifest is built. Request removal buckets to include
+        deadlines inherited from parents in a separate histogram."""
         with self._lock:
-            _, manifest = self._export_snapshot(scope)
+            _, manifest = self._export_snapshot(scope, include_removal_buckets)
             counts = manifest["counts"]
             self._append_consent_receipt(
                 "export", "manifest_exported", 0, scope=scope,
@@ -1032,17 +1050,17 @@ class MemoryStore:
                         "manifest_only": True})
             return manifest
 
-    def export(self, scope: str | None = None) -> dict:
+    def export(self, scope: str | None = None, *, include_removal_buckets: bool = False) -> dict:
         """Visible facts plus the value free manifest.
 
         The facts list is unchanged from earlier versions, so existing
         readers keep working. Tombstone hashes, salt, and the audit log
         stay behind. Only their counts cross, inside the manifest.
         Expired facts are purged before either part is built. The export
-        itself is receipted after the document is built, so the export
-        shape is unchanged and no receipt crosses inside it."""
+        itself is receipted after the document is built. Optional removal
+        buckets only affect the manifest. Fact deadlines stay as written."""
         with self._lock:
-            hidden, manifest = self._export_snapshot(scope)
+            hidden, manifest = self._export_snapshot(scope, include_removal_buckets)
             visible = [f for f in sorted(self._facts.values(),
                                          key=lambda f: f.seq)
                        if f.id not in hidden]
