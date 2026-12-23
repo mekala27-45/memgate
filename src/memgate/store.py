@@ -606,12 +606,16 @@ class MemoryStore:
         only. Remaining room is None where that limit is unset, and never
         negative; over_quota carries the excess case."""
         with self._lock:
-            self._purge_expired()
-            scopes = ({f.scope for f in self._facts.values()}
-                      | set(self._scope_quotas) | set(self._quota_blocked))
+            now = self._clock()
+            self._purge_expired(now=now)
+            usage: dict[str | None, tuple[int, int]] = {}
+            for fact in self._facts.values():
+                count, size = usage.get(fact.scope, (0, 0))
+                usage[fact.scope] = count + 1, size + fact.size_bytes
+            scopes = usage.keys() | self._scope_quotas.keys() | self._quota_blocked.keys()
             entries = []
             for scope in sorted(scopes, key=lambda sc: (sc is not None, sc or "")):
-                facts, used = self._scope_usage(scope)
+                facts, used = usage.get(scope, (0, 0))
                 quota = self._scope_quotas.get(scope)
                 max_facts = quota.max_facts if quota else None
                 max_bytes = quota.max_bytes if quota else None
@@ -631,7 +635,7 @@ class MemoryStore:
                     "blocked_total": self._quota_blocked.get(scope, 0),
                 })
             return {
-                "generated_at": self._clock(),
+                "generated_at": now,
                 "scopes": entries,
                 "totals": {
                     "facts": sum(e["facts"] for e in entries),

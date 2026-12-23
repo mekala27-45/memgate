@@ -67,6 +67,12 @@ A write that would push its scope over either limit raises `QuotaExceeded` befor
 
 `quota_report()` returns one entry per scope that has facts, a quota, or a blocked write, sorted with the unattributed bucket first: stored facts, stored bytes, both limits, remaining room for each limit (`None` where that limit is unset, never negative), an `over_quota` flag, and the lifetime blocked count for the scope, plus totals. The report is value free apart from scope labels, same rule as the manifest. Lowering a quota below current usage evicts nothing. The report shows the scope over quota and new writes stay blocked until forget or retention expiry frees room.
 
+The report uses `generated_at` as its cutoff. If a parent expires at that
+instant, the report excludes both the parent and its descendants, even
+across scopes. It totals the remaining facts in one pass, including
+withheld facts. A scope with only a quota or a blocked write still
+appears with zero usage.
+
 Quotas, attribution, and blocked counts persist in the store file. A file saved before quotas loads with no quotas and every fact unattributed. A present but malformed quota entry is rejected on load instead of guessed at, because a guessed quota could admit writes the file meant to block. A store already over a saved quota loads as it stands, with nothing evicted.
 
 ## Recall audit
