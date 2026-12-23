@@ -12,6 +12,13 @@ I built memgate because asking an agent to forget something in chat is not a con
 
 Every fact records `derived_from` lineage. That lineage is what makes forget and withhold reach summaries and inferences instead of only the named fact.
 
+The store keeps an in-memory index from each parent to its children.
+A hold, forget or expiry follows those links, visiting each reachable
+fact once even when several branches meet. Removing a shared child also
+clears its links from surviving parents. The index uses memory proportional
+to the number of distinct links and is rebuilt on load. The saved format
+is unchanged. Expiry checks still scan the store to find due roots.
+
 ## Export manifest
 
 `export(scope=...)` returns the visible facts plus a value free manifest, and `export_manifest(scope=...)` returns the manifest alone for an auditor who should not receive even the visible facts. The facts list is unchanged from earlier versions, so existing readers keep working. The manifest carries `manifest_version`, the export scope, and a generation time, then:

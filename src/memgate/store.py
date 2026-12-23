@@ -440,6 +440,7 @@ class MemoryStore:
         self._holds: dict[str, Hold] = {}
         self._tombstones: set[str] = set()
         self._index: dict[str, set[str]] = {}
+        self._children: dict[str, set[str]] = {}
         self._audit: list[dict] = []
         self._consent_receipts: list[dict] = []
         self._seq = 0
@@ -482,6 +483,8 @@ class MemoryStore:
     def _index_add(self, fact: Fact) -> None:
         for tok in tokens(f"{fact.subject} {fact.predicate} {fact.value}"):
             self._index.setdefault(tok, set()).add(fact.id)
+        for parent in fact.derived_from:
+            self._children.setdefault(parent, set()).add(fact.id)
 
     def _index_remove(self, fact: Fact) -> None:
         for tok in tokens(f"{fact.subject} {fact.predicate} {fact.value}"):
@@ -490,19 +493,24 @@ class MemoryStore:
                 ids.discard(fact.id)
                 if not ids:
                     del self._index[tok]
+        # A removed fact can also have a parent outside the cascade.
+        # Unlink every incoming edge, regardless of removal order.
+        for parent in fact.derived_from:
+            children = self._children.get(parent)
+            if children:
+                children.discard(fact.id)
+                if not children:
+                    del self._children[parent]
 
     def _dependents(self, root_ids: set[str]) -> set[str]:
         """Transitive closure of facts derived from any root, roots included."""
         result = set(root_ids)
-        frontier = set(root_ids)
+        frontier = list(result)
         while frontier:
-            nxt = {
-                f.id
-                for f in self._facts.values()
-                if f.id not in result and frontier.intersection(f.derived_from)
-            }
-            result |= nxt
-            frontier = nxt
+            for child in self._children.get(frontier.pop(), ()):
+                if child not in result:
+                    result.add(child)
+                    frontier.append(child)
         return result
 
     def _hidden_ids(self, scope: str | None, *, now: float | None = None) -> set[str]:
@@ -716,9 +724,14 @@ class MemoryStore:
                         detail={"fact_quota_exceeded": fact_over,
                                 "byte_quota_exceeded": byte_over})
                     raise QuotaExceeded(scope, fact_over, byte_over)
+            # A damaged snapshot can have a counter behind its saved IDs.
+            # Never replace a live fact and inherit its index entries.
+            next_id = f"f{self._seq + 1}"
+            if next_id in self._facts:
+                raise MemgateError("saved sequence would reuse a live fact id")
             self._seq += 1
             fact = Fact(
-                id=f"f{self._seq}",
+                id=next_id,
                 subject=subject,
                 predicate=predicate,
                 value=value,
@@ -1170,6 +1183,8 @@ class MemoryStore:
                 scope=fact_scope,
             )
             store._facts[fact.id] = fact
+        # Both indexes are derived from the final snapshot, never serialized.
+        for fact in store._facts.values():
             store._index_add(fact)
         store._holds = {
             fid: Hold(entries=_load_hold_entries(raw))
