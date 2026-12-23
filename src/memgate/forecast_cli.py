@@ -7,7 +7,7 @@ import math
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
-from .expiry_forecast import ExpiryForecast, forecast_expiry
+from .expiry_forecast import ExpiryForecast, _horizon_label, forecast_expiry
 
 MAX_BYTES = 8 * 1024 * 1024
 
@@ -89,7 +89,7 @@ def read_forecast(path: str, now: str | None) -> ExpiryForecast:
 
 def render_forecast(report: ExpiryForecast, as_json: bool) -> str:
     # Explicitly select aggregate fields. The library also reports IDs and scopes.
-    within = {f"{days:g}": count for days, count in report.within_horizon.items()}
+    within = {_horizon_label(days): count for days, count in report.within_horizon.items()}
     if as_json:
         return json.dumps({
             "now": report.now,

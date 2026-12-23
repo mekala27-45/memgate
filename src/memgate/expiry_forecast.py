@@ -18,14 +18,24 @@ from __future__ import annotations
 
 import math
 import time
+from bisect import bisect_left
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from heapq import nsmallest
+from itertools import accumulate
 
 from ._report_scope import scope_key
+from ._report_time import SECONDS_PER_DAY as SECONDS_PER_DAY
+from ._report_time import elapsed_days
 from ._retention import removal_deadlines
 
-SECONDS_PER_DAY = 86_400.0
 DEFAULT_HORIZONS_DAYS = (1.0, 7.0, 30.0)
+
+
+def _horizon_label(days: float) -> str:
+    """Keep short day labels only when they preserve the exact horizon."""
+    label = f"{days:g}"
+    return label if float(label) == days else str(days)
 
 
 @dataclass(frozen=True)
@@ -82,9 +92,9 @@ class ExpiryForecast:
             "",
         ]
         for horizon in self.horizons_days:
-            lines.append(
-                f"- Expiring within {horizon:g} days: {self.within_horizon[horizon]}"
-            )
+            unit = "day" if horizon == 1 else "days"
+            label = _horizon_label(horizon)
+            lines.append(f"- Expiring within {label} {unit}: {self.within_horizon[horizon]}")
         if self.soonest:
             lines += ["", "Soonest expiries (ids only):", ""]
             for entry in self.soonest:
@@ -145,6 +155,33 @@ def _effective_expiries(snapshot: list[Mapping]) -> tuple[dict[int, float], set[
     return removal_deadlines(sources, child_rows), malformed
 
 
+def _soonest(
+    snapshot: list[Mapping],
+    deadlines: dict[int, float],
+    invalid: set[int],
+    moment: float,
+    limit: int,
+) -> tuple[ExpiringRecord, ...]:
+    if limit == 0:
+        return ()
+
+    def candidates() -> Iterable[tuple[float, str, int]]:
+        for index, expiry in deadlines.items():
+            if index in invalid or expiry <= moment:
+                continue
+            record_id = snapshot[index].get("id")
+            label = (
+                record_id if isinstance(record_id, str) and record_id.strip() else f"record-{index}"
+            )
+            # Equal deadlines and labels retain snapshot order, even for derived facts.
+            yield expiry, label, index
+
+    return tuple(
+        ExpiringRecord(label, snapshot[index].get("scope"), expiry, elapsed_days(expiry, moment))
+        for expiry, label, index in nsmallest(limit, candidates())
+    )
+
+
 def forecast_expiry(
     records: Iterable[Mapping],
     *,
@@ -159,15 +196,14 @@ def forecast_expiry(
     horizons = tuple(sorted({float(h) for h in horizons_days}))
     if any(not math.isfinite(h) or h <= 0 for h in horizons):
         raise ValueError("horizons must be positive finite days")
-    if soonest_limit < 0:
-        raise ValueError("soonest_limit must not be negative")
+    if type(soonest_limit) is not int or soonest_limit < 0:
+        raise ValueError("soonest_limit must be a nonnegative integer")
 
     snapshot = list(records)
     deadlines, invalid = _effective_expiries(snapshot)
     expired = no_expiry = malformed = 0
-    within = {horizon: 0 for horizon in horizons}
+    starts = [0] * len(horizons)
     by_scope: dict[str, dict[str, int]] = {}
-    upcoming: list[ExpiringRecord] = []
 
     for index, record in enumerate(snapshot):
         scope = scope_key(record.get("scope"), missing="unattributed")
@@ -189,17 +225,12 @@ def forecast_expiry(
             bucket["expired"] += 1
             continue
         bucket["upcoming"] += 1
-        days = (expiry - moment) / SECONDS_PER_DAY
-        for horizon in horizons:
-            if days <= horizon:
-                within[horizon] += 1
-        record_id = record.get("id")
-        label = record_id if isinstance(record_id, str) and record_id.strip() else f"record-{index}"
-        upcoming.append(
-            ExpiringRecord(label, record.get("scope"), expiry, days)
-        )
+        # Count each deadline at its first inclusive horizon. The prefix
+        # sum below carries it into every later horizon.
+        first = bisect_left(horizons, elapsed_days(expiry, moment))
+        if first < len(horizons):
+            starts[first] += 1
 
-    upcoming.sort(key=lambda entry: (entry.expires_at, entry.record_id))
     return ExpiryForecast(
         now=moment,
         horizons_days=horizons,
@@ -207,7 +238,7 @@ def forecast_expiry(
         expired=expired,
         no_expiry=no_expiry,
         malformed=malformed,
-        within_horizon=within,
+        within_horizon=dict(zip(horizons, accumulate(starts), strict=True)),
         by_scope=dict(sorted(by_scope.items())),
-        soonest=tuple(upcoming[:soonest_limit]),
+        soonest=_soonest(snapshot, deadlines, invalid, moment, soonest_limit),
     )

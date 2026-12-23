@@ -267,6 +267,13 @@ its own bucket. Ambiguous parent IDs or invalid links raise `ValueError`.
 Upcoming entries show only record IDs, scopes, effective deadlines and
 time remaining. Forecasting leaves the records unchanged.
 
+Use `horizons_days=[1, 1.5, 7]` to count removals within 24 hours, 36
+hours and one week. Each window includes its endpoint. Duplicate windows
+count once and distinct fractional windows keep separate labels. Set
+`soonest_limit=0` to skip building the list of upcoming records while
+keeping all counts. A positive integer limits the list, with ties broken
+by record ID and then input order.
+
 ### Check a saved export from the terminal
 
 Save the full result of `store.export()` as JSON in a private directory.
