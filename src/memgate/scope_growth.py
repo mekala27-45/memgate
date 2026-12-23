@@ -1,9 +1,8 @@
 """Scope growth report over memory record timestamps.
 
-Quota headroom says a scope is near its cap. Growth says when it
-gets there. This report buckets record writes by scope and day,
-reports recent daily growth, and projects days to quota where a
-quota is supplied.
+Every row in the snapshot counts toward its scope's fact limit.
+Only writes in the closed interval ending at the report time
+contribute to the daily rate.
 
 Projection is linear on the recent window. A burst import reads as
 growth until the window passes it, which the window length in the
@@ -55,7 +54,9 @@ class ScopeGrowthReport:
 
     @property
     def fastest_scope(self) -> str | None:
-        return self.scopes[0].scope if self.scopes else None
+        if not self.scopes or not self.scopes[0].recent_writes:
+            return None
+        return self.scopes[0].scope
 
     def to_dict(self) -> dict:
         return {
@@ -99,9 +100,11 @@ def scope_growth_report(
     quotas: Mapping[str | None, int] | None = None,
 ) -> ScopeGrowthReport:
     """Fold record write times by scope into growth measures."""
-    if window_days <= 0:
-        raise ValueError("window_days must be positive")
+    if not math.isfinite(window_days) or window_days <= 0:
+        raise ValueError("window_days must be positive and finite")
     moment = time.time() if now is None else float(now)
+    if not math.isfinite(moment):
+        raise ValueError("now must be finite")
     cutoff = moment - window_days * SECONDS_PER_DAY
     totals: dict[str, int] = {}
     recent: dict[str, int] = {}
@@ -117,7 +120,7 @@ def scope_growth_report(
         if stamp is None:
             undated += 1
             continue
-        if stamp >= cutoff:
+        if cutoff <= stamp <= moment:
             recent[label] = recent.get(label, 0) + 1
     quota_map = {scope_key(s): q for s, q in (quotas or {}).items()}
     scopes = []
@@ -126,8 +129,11 @@ def scope_growth_report(
         growth = writes / window_days
         quota = quota_map.get(label)
         days = None
-        if quota is not None and growth > 0:
-            days = max((quota - count) / growth, 0.0)
+        if quota is not None:
+            if count >= quota:
+                days = 0.0
+            elif growth > 0:
+                days = (quota - count) / growth
         scopes.append(ScopeGrowth(label, count, writes, growth, days))
     scopes.sort(key=lambda item: (-item.daily_growth, item.scope))
     return ScopeGrowthReport(total, undated, tuple(scopes), float(window_days))

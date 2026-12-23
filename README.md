@@ -334,12 +334,22 @@ deletion decision.
 
 ## Scope growth
 
-Quota headroom says a scope is near its cap. Growth says when it
-gets there: recent daily writes by scope and projected days to
-quota where a quota is supplied.
+Use `scope_growth_report` to estimate days until a scope reaches its
+fact limit. Every supplied row uses one slot. Only writes from the start
+of the window through `now`, including both endpoints, count toward the
+daily rate. Future timestamps never increase that rate. The report
+reads `created_at` or, if absent, `stored_at` as epoch seconds or ISO
+timestamps. Naive timestamps use UTC.
 
-Limits: projection is linear on the recent window. A burst import
-reads as growth until the window passes it.
+A scope at or above its limit reports zero days, even without recent
+writes. Below the limit, the projection divides free slots by the
+recent daily rate. A burst import can skew this estimate. No limit or
+no rate below the limit yields `None`. Without recent writes in any
+scope, `fastest_scope` is also `None`.
+
+Native exported facts lack write timestamps. They count toward the
+snapshot total but cannot establish a rate. Withheld facts can be
+absent from the export. Use `store.quota_report()` for actual usage.
 
 ## Export summary
 
