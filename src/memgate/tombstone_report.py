@@ -6,8 +6,8 @@ tombstone records by scope and age into counts, oldest tombstones,
 and the share past a retention window where compaction review is
 due.
 
-Compaction itself stays a policy decision. This report sizes the
-pile and dates it.
+Native store manifests expose a global total only. That count has no
+individual dates or scope attribution. Compaction stays a policy decision.
 """
 
 from __future__ import annotations
@@ -78,13 +78,27 @@ def _epoch(value: Any) -> float | None:
     return None
 
 
+def _snapshot_total(document: Mapping[str, Any]) -> int:
+    manifest = document.get("manifest", document)
+    if not isinstance(manifest, Mapping):
+        raise ValueError("expected a manifest mapping")
+    version = manifest.get("manifest_version")
+    if type(version) is not int or version != 1:
+        raise ValueError("expected a version 1 manifest")
+    counts = manifest.get("counts")
+    total = counts.get("tombstones") if isinstance(counts, Mapping) else None
+    if type(total) is not int or total < 0:
+        raise ValueError("expected a nonnegative integer in counts.tombstones")
+    return total
+
+
 def tombstone_report(
-    tombstones: Iterable[Mapping[str, Any]],
+    tombstones: Mapping[str, Any] | Iterable[Mapping[str, Any]],
     *,
     now: float | None = None,
     window_days: float = 180.0,
 ) -> TombstoneReport:
-    """Fold tombstone records into accumulation measures."""
+    """Summarize individual tombstone rows or a single native store snapshot."""
     if window_days <= 0:
         raise ValueError("window_days must be positive")
     moment = time.time() if now is None else float(now)
@@ -93,9 +107,23 @@ def tombstone_report(
     undated = 0
     past = 0
     oldest: float | None = None
-    for record in tombstones:
+    single = isinstance(tombstones, Mapping)
+    rows = (tombstones,) if single else tombstones
+    snapshot_total = None
+    for record in rows:
         if not isinstance(record, Mapping):
             raise ValueError("tombstones must be mappings")
+        if snapshot_total is not None:
+            raise ValueError("a snapshot must be the only input")
+        if "decision" in record or "outcome" in record or "event" in record:
+            raise ValueError("receipts and audit events are not tombstones")
+        if single or any(k in record for k in (
+            "manifest", "manifest_version", "counts", "facts", "generated_at", "tombstones"
+        )):
+            if total:
+                raise ValueError("a snapshot must be the only input")
+            snapshot_total = _snapshot_total(record)
+            continue
         total += 1
         label = scope_key(record.get("scope"))
         by_scope[label] = by_scope.get(label, 0) + 1
@@ -107,6 +135,9 @@ def tombstone_report(
         oldest = age_days if oldest is None else max(oldest, age_days)
         if age_days > window_days:
             past += 1
+    if snapshot_total is not None:
+        # generated_at and scope describe the export, not individual deletions.
+        total = undated = snapshot_total
     return TombstoneReport(
         tombstones=total,
         undated=undated,

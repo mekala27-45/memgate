@@ -362,12 +362,31 @@ or `manifest_exported`).
 
 ## Tombstones
 
-Forgetting leaves tombstones so deleted facts stay deleted.
-Tombstone report folds them by scope and age and names the share
-past a retention window where compaction review is due.
+Count the distinct tombstones in one store snapshot.
 
-Limits: compaction stays a policy decision. The report sizes the
-pile and dates it.
+```python
+from memgate import MemoryStore, tombstone_report
+
+store = MemoryStore()
+parent = store.remember("trip", "city", "Lisbon")
+store.remember("flight", "arrival", "LISBON", derived_from=(parent.fact_id,))
+assert store.forget(parent.fact_id) == 2
+report = tombstone_report(store.export_manifest())
+assert report.tombstones == report.undated == 1
+assert report.past_window_share is None
+```
+
+The two facts share a normalized value, so forgetting them creates one
+tombstone. Pass a version 1 manifest or full export directly or as the
+only item in an iterable. The report reads the global `counts.tombstones`
+total. The export's time and scope say nothing about when or where the
+deletions occurred, so all entries are undated and `by_scope` is empty.
+
+For an age breakdown, supply a separate iterable of individual tombstone
+rows with optional `scope` and `deleted_at` or `created_at` fields. Only
+dated rows enter the share past the review window. Mixing these rows
+with snapshots, combining snapshots or passing consent receipts or audit
+events raises `ValueError`. The report never removes tombstones.
 
 ## Recall mix
 
