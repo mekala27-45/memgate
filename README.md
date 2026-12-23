@@ -351,3 +351,12 @@ past a retention window where compaction review is due.
 
 Limits: compaction stays a policy decision. The report sizes the
 pile and dates it.
+
+## Recall mix
+
+Recall audit checks correctness. Mix checks shape: hit, miss, and
+withheld rates by scope. Withheld stays separate from misses,
+because policy and absence need different responses.
+
+Limits: outcomes are read as recorded. Fact values never enter the
+report.
