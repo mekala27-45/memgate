@@ -27,6 +27,7 @@ from .store import (
     verify_consent_receipts,
 )
 from .tag_report import TagReport, tag_report
+from .recall_mix import RecallMixReport, recall_mix_report
 from .tombstone_report import TombstoneReport, tombstone_report
 
 __all__ = [
@@ -68,7 +69,9 @@ __all__ = [
     "scope_growth_report",
     "tag_report",
     "verify_consent_receipts",
+    "RecallMixReport",
     "TombstoneReport",
+    "recall_mix_report",
     "tombstone_report",
 ]
 __version__ = "0.1.0"
