@@ -277,14 +277,21 @@ keep their original scope.
 
 ## Scope balance
 
-Scope quotas only speak when a write is refused. The scope balance
-report shows the shape before refusal: fact counts, value and record
-bytes, share of the store, and headroom against fact and byte quotas,
-with scopes near or over their ceiling named. Output carries counts
-and bytes only, never fact values.
+Use `scope_balance_report` to see fact counts, byte usage and headroom
+for each scope in a snapshot. For a full fact row, `quota_bytes` counts
+the UTF-8 bytes in its subject, predicate, value and tags. This matches
+the store's accounting. IDs, expiry dates, scope labels and JSON syntax
+do not use quota. A fact with subject `user`, predicate `note`, value
+`café` and one tag `x` uses 14 bytes. A 14-byte quota fits it exactly.
 
-Limits: record bytes measure the serialized snapshot row, which can
-differ from the store file layout after compaction.
+`value_bytes` measures the value alone. `record_bytes` measures the
+serialized row. If any row in a scope lacks complete content fields,
+including a list or tuple of tags, `quota_bytes` is null. That scope
+keeps using serialized bytes for headroom and threshold warnings.
+
+An export can omit withheld facts. Use `store.quota_report()` for full
+usage including those facts. The snapshot report shows negative
+headroom when a limit has been lowered below usage.
 
 ## Tag report
 

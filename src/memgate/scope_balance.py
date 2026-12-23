@@ -6,11 +6,10 @@ and optional per scope quotas and shows the balance before refusal:
 fact counts, stored bytes, share of the store, and headroom against
 fact and byte quotas, with scopes near their ceiling named.
 
-Bytes are measured on the serialized record without its value field
-counted separately from value bytes, and no value text appears in the
-output. A scope already over quota is reported as over, not clamped,
-because lowering a quota below current usage is a state a person
-should see plainly.
+For complete fact rows the quota uses the same content bytes as the store.
+Serialized row size stays available separately. Incomplete snapshots use
+the original serialized size for the entire affected scope. A negative
+headroom means usage exceeds the limit.
 """
 
 from __future__ import annotations
@@ -21,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ._report_scope import scope_key
+from .store import _fact_bytes
 
 
 @dataclass(frozen=True)
@@ -34,6 +34,12 @@ class ScopeBalance:
     share: float
     max_facts: int | None = None
     max_bytes: int | None = None
+    quota_bytes: int | None = None
+
+    @property
+    def bytes_used(self) -> int:
+        """Bytes compared with the limit. Never combine different units in one scope."""
+        return self.record_bytes if self.quota_bytes is None else self.quota_bytes
 
     @property
     def fact_headroom(self) -> int | None:
@@ -41,7 +47,7 @@ class ScopeBalance:
 
     @property
     def byte_headroom(self) -> int | None:
-        return self.max_bytes - self.record_bytes if self.max_bytes is not None else None
+        return self.max_bytes - self.bytes_used if self.max_bytes is not None else None
 
     @property
     def over_quota(self) -> bool:
@@ -55,6 +61,7 @@ class ScopeBalance:
             "facts": self.facts,
             "value_bytes": self.value_bytes,
             "record_bytes": self.record_bytes,
+            "quota_bytes": self.quota_bytes,
             "share": self.share,
             "max_facts": self.max_facts,
             "max_bytes": self.max_bytes,
@@ -82,11 +89,23 @@ class ScopeBalanceReport:
     def to_markdown(self) -> str:
         lines = ["## Scope balance", "", f"Facts: {self.total_facts}."]
         for scope in self.scopes:
+            unit = "serialized" if scope.quota_bytes is None else "content"
             lines.append(
                 f"- {scope.scope}: {scope.facts} facts, "
-                f"{scope.share:.1%} of store, {scope.record_bytes} bytes"
+                f"{scope.share:.1%} of store, {scope.bytes_used} {unit} bytes"
             )
         return "\n".join(lines) + "\n"
+
+
+def _content_bytes(record: Mapping[str, Any]) -> int | None:
+    """Only apply the store formula when the row has all its content fields."""
+    subject, predicate, value = (record.get(key) for key in ("subject", "predicate", "value"))
+    tags = record.get("tags")
+    if not all(isinstance(part, str) for part in (subject, predicate, value)):
+        return None
+    if not isinstance(tags, (list, tuple)) or not all(isinstance(tag, str) for tag in tags):
+        return None
+    return _fact_bytes(subject, predicate, value, tuple(tags))
 
 
 def scope_balance_report(
@@ -102,6 +121,7 @@ def scope_balance_report(
     facts: dict[str, int] = {}
     value_bytes: dict[str, int] = {}
     record_bytes: dict[str, int] = {}
+    quota_bytes: dict[str, int | None] = {}
     total = 0
     for record in records:
         if not isinstance(record, Mapping):
@@ -113,6 +133,9 @@ def scope_balance_report(
         value_bytes[scope] = value_bytes.get(scope, 0) + (
             len(value.encode("utf-8")) if isinstance(value, str) else 0
         )
+        previous = quota_bytes.get(scope, 0)
+        size = _content_bytes(record)
+        quota_bytes[scope] = None if previous is None or size is None else previous + size
         serialized = json.dumps(record, sort_keys=True, default=str)
         record_bytes[scope] = record_bytes.get(scope, 0) + len(serialized.encode("utf-8"))
 
@@ -127,6 +150,7 @@ def scope_balance_report(
             facts=facts[scope],
             value_bytes=value_bytes.get(scope, 0),
             record_bytes=record_bytes.get(scope, 0),
+            quota_bytes=quota_bytes[scope],
             share=facts[scope] / total if total else 0.0,
             max_facts=max_facts if isinstance(max_facts, int) else None,
             max_bytes=max_bytes if isinstance(max_bytes, int) else None,
@@ -136,7 +160,7 @@ def scope_balance_report(
             balance.facts / balance.max_facts if balance.max_facts else None
         )
         byte_ratio = (
-            balance.record_bytes / balance.max_bytes if balance.max_bytes else None
+            balance.bytes_used / balance.max_bytes if balance.max_bytes else None
         )
         if balance.over_quota or any(
             ratio is not None and ratio >= near_ceiling_share
