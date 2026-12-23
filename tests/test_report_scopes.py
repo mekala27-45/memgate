@@ -54,7 +54,9 @@ class ScopeIdentityTests(unittest.TestCase):
             {"scope": " work ", "result": "hit"},
             {"outcome": "miss"},
         ])
-        self.assertEqual(mix.by_scope["work"], {"hits": 0, "misses": 0, "withheld": 1})
+        self.assertEqual(mix.by_scope["work"], {
+            "hits": 0, "misses": 0, "withheld": 1, "unknown": 0,
+        })
         self.assertEqual(mix.by_scope[" work "]["hits"], 1)
         self.assertEqual(mix.by_scope["default"]["misses"], 1)
 

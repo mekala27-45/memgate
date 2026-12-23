@@ -397,9 +397,47 @@ events raises `ValueError`. The report never removes tombstones.
 
 ## Recall mix
 
-Recall audit checks correctness. Mix checks shape: hit, miss, and
-withheld rates by scope. Withheld stays separate from misses,
-because policy and absence need different responses.
+Count hits, misses, withheld requests and unknown outcomes in a stream
+of recall events. The command reads UTF-8 JSON Lines from a file or
+standard input. A record can be up to 1 MiB, excluding its line ending.
+Blank lines are ignored.
 
-Limits: outcomes are read as recorded. Fact values never enter the
-report.
+```sh
+PYTHONPATH=src python3 -m memgate recall-mix - --json <<'JSONL'
+{"scope":"travel","outcome":"hit"}
+{"scope":"travel","outcome":"miss"}
+{"scope":"work","outcome":"withheld"}
+{"scope":"work","outcome":"pending"}
+JSONL
+```
+
+These four events produce one hit, one miss, one withheld request and
+one unknown. The hit rate is 50% because only hits and misses enter the
+denominator. With no decided requests the JSON rate is `null`.
+
+Use `outcome` for a status. If that field is absent, `result` is treated as
+a status alias. Send status codes instead of recalled content. Matching
+ignores capitalization and surrounding whitespace.
+
+| Count | Accepted labels |
+| --- | --- |
+| Hits | `hit`, `found`, `recalled` |
+| Misses | `miss`, `not_found`, `empty` |
+| Withheld | `withheld`, `blocked`, `withhold` |
+
+Each other event increments `unknown`, including repeated values.
+`unknown_outcomes` now contains only the distinct reasons `missing`,
+`invalid_type` and `unrecognized`. Earlier versions copied unfamiliar
+labels into this list, which could expose recalled text.
+
+The CLI omits scope names by default. Use `--json --by-scope` only when
+the recipient can see those names. The Python function
+`recall_mix_report(events)` includes scopes by default. Pass
+`include_scopes=False` to avoid retaining them. Missing and null scopes
+use `default`. The literal name `default` becomes `name:default`, following
+the [scope naming rules](#scope-names-in-reports). Blank names are invalid.
+
+Malformed records, duplicate keys, nonfinite numbers and invalid scope
+types stop the command with exit code 2 and a line number. It prints
+no partial report. This summary counts caller-supplied decisions.
+Use the recall audit to check whether stored facts are visible as intended.
