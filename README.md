@@ -300,8 +300,15 @@ and one off labels stop slicing anything. The tag report counts usage,
 untagged share, cooccurring pairs, and singleton tags that are
 usually typos or abandoned labels. Fact values never appear.
 
-Limits: the report counts labels as written. It does not merge near
-duplicate tags, because that merge is a user decision.
+The report trims whitespace, drops blank tags and counts each tag
+once per record. It keeps similar spellings separate.
+
+Pair keys normally look like `a + b`. A key with multiple possible
+splits, or one starting with `pair:`, uses that prefix followed by a
+JSON array of the two sorted tags. This keeps `pair:["a", "b + c"]`
+distinct from `pair:["a + b", "c"]`. Both would otherwise read as
+`a + b + c`. To recover the tags, parse the text after `pair:` as JSON
+for prefixed keys. Split all other keys on the exact string `" + "`.
 
 ## Consent decision summary
 

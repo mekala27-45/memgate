@@ -12,6 +12,7 @@ Fact values, subjects, and predicates never do.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from itertools import combinations
@@ -65,6 +66,15 @@ class TagReport:
         return "\n".join(lines) + "\n"
 
 
+def _pair_key(left: str, right: str) -> str:
+    """Keep readable keys when the two tags can be recovered by splitting."""
+    label = f"{left} + {right}"
+    # Check the joined label because the separators in "! + + z" overlap.
+    if label.startswith("pair:") or label.find(" + ") != label.rfind(" + "):
+        return "pair:" + json.dumps([left, right], ensure_ascii=False)
+    return label
+
+
 def tag_report(records: Iterable[Mapping[str, Any]]) -> TagReport:
     """Count tag usage, untagged records, and tag cooccurrence."""
     tag_counts: dict[str, int] = {}
@@ -88,7 +98,7 @@ def tag_report(records: Iterable[Mapping[str, Any]]) -> TagReport:
         for tag in tags:
             tag_counts[tag] = tag_counts.get(tag, 0) + 1
         for left, right in combinations(tags, 2):
-            key = f"{left} + {right}"
+            key = _pair_key(left, right)
             cooccurrence[key] = cooccurrence.get(key, 0) + 1
     return TagReport(
         total=total,
