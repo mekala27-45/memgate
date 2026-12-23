@@ -22,6 +22,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
 from ._report_scope import scope_key
+from ._retention import removal_deadlines
 
 SECONDS_PER_DAY = 86_400.0
 DEFAULT_HORIZONS_DAYS = (1.0, 7.0, 30.0)
@@ -138,19 +139,10 @@ def _effective_expiries(snapshot: list[Mapping]) -> tuple[dict[int, float], set[
     if not duplicates.isdisjoint(children):
         raise ValueError("a referenced parent ID occurs more than once")
 
-    # Earliest first means every reachable record is settled once. This also
-    # handles diamonds, cycles and snapshots in reverse chronological order.
-    deadlines: dict[int, float] = {}
-    for deadline, root in sorted(sources):
-        stack = [root]
-        while stack:
-            current = stack.pop()
-            if current in deadlines:
-                continue
-            deadlines[current] = deadline
-            if current in ids:
-                stack.extend(children.get(ids[current], ()))
-    return deadlines, malformed
+    def child_rows(index: int) -> Iterable[int]:
+        return children.get(ids[index], ()) if index in ids else ()
+
+    return removal_deadlines(sources, child_rows), malformed
 
 
 def forecast_expiry(
