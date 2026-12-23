@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from itertools import chain
@@ -185,6 +187,35 @@ def _restricted_entries(
     return entries
 
 
+def _expired_indices(
+    records: list[Mapping], moment: float, id_counts: Counter[str]
+) -> set[int]:
+    """Follow due roots through unambiguous edges in a possibly partial audit."""
+    children: dict[str, list[int]] = {}
+    due: set[int] = set()
+    for index, record in enumerate(records):
+        bound = record.get("expires_at")
+        if isinstance(bound, (int, float)) and not isinstance(bound, bool) and moment >= bound:
+            due.add(index)
+        parents = record.get("derived_from")
+        if isinstance(parents, (list, tuple)):
+            for parent in parents:
+                if isinstance(parent, str) and id_counts[parent] == 1:
+                    children.setdefault(parent, []).append(index)
+
+    # Positions identify rows even when IDs are missing or repeated. Never
+    # resolve an edge using the fallback label shown in a finding.
+    pending = list(due)
+    while pending:
+        key = records[pending.pop()].get("id")
+        if isinstance(key, str):
+            for child in children.get(key, ()):
+                if child not in due:
+                    due.add(child)
+                    pending.append(child)
+    return due
+
+
 def audit_records(
     records: Iterable[Mapping],
     *,
@@ -207,11 +238,12 @@ def audit_records(
 
     Provenance fields must be present. Subject and predicate must also
     be non empty text, and derived_from must be a list or tuple. With
-    check_lineage, a derived_from parent absent from the snapshot is a
-    low finding. Leave it off for a scoped visible set, where a parent
-    can be legitimately withheld from that scope.
+    check_lineage, missing or ambiguous parents are reported. Expiry
+    always propagates along uniquely resolved links in this snapshot.
     """
     moment = time.time() if now is None else now
+    if not math.isfinite(moment):
+        raise ValueError("now must be finite")
     snapshot = list(records)
     for record in snapshot:
         if not isinstance(record, Mapping):
@@ -220,20 +252,16 @@ def audit_records(
     restricted = _restricted_entries(withheld_values, forgotten_values)
     required = tuple(provenance_fields)
     ids = [_record_id(record, index) for index, record in enumerate(snapshot)]
-    known_ids = {
+    id_counts = Counter(
         record["id"]
         for record in snapshot
         if isinstance(record.get("id"), str) and record["id"].strip()
-    }
+    )
+    due = _expired_indices(snapshot, moment, id_counts)
 
     for index, record in enumerate(snapshot):
         record_id = ids[index]
-        expires_at = record.get("expires_at")
-        if (
-            isinstance(expires_at, (int, float))
-            and not isinstance(expires_at, bool)
-            and moment >= expires_at
-        ):
+        if index in due:
             findings.append(AuditFinding(
                 code="expired_recallable",
                 severity="high",
@@ -248,8 +276,9 @@ def audit_records(
                 value = record[field_name]
                 if not isinstance(value, str) or not value.strip():
                     missing.append(field_name)
-            elif field_name == "derived_from" and not isinstance(
-                record[field_name], (list, tuple)
+            elif field_name == "derived_from" and (
+                not isinstance(record[field_name], (list, tuple))
+                or any(not isinstance(p, str) or not p.strip() for p in record[field_name])
             ):
                 missing.append(field_name)
         if missing:
@@ -265,15 +294,19 @@ def audit_records(
         if check_lineage:
             parents = record.get("derived_from")
             if isinstance(parents, (list, tuple)):
-                dangling = [
-                    parent for parent in parents
-                    if isinstance(parent, str) and parent not in known_ids
-                ]
-                if dangling:
+                counts = {id_counts[p] for p in parents if isinstance(p, str) and p.strip()}
+                if 0 in counts:
                     findings.append(AuditFinding(
                         code="dangling_lineage",
                         severity="low",
                         message="record derives from parents absent from the snapshot",
+                        record_ids=(record_id,),
+                    ))
+                if any(count > 1 for count in counts):
+                    findings.append(AuditFinding(
+                        code="ambiguous_lineage",
+                        severity="medium",
+                        message="a parent id occurs more than once in the snapshot",
                         record_ids=(record_id,),
                     ))
         text = _record_text(record)
@@ -378,15 +411,15 @@ def audit_store(
     included. Withheld values name material that must stay hidden in
     this scope. Forgotten values must stay hidden in every scope.
 
-    Every public read purges due expiry first, so an expired record
-    that a read would still serve cannot hide here. Passing a now
-    ahead of the store clock still flags records whose bound falls
-    before that moment, which is the pre expiry warning case.
+    Use the export timestamp as the default audit time. Sample it before
+    listing so a deadline crossed between reads cannot make an earlier
+    list look stale. Explicit now projects expiry without advancing the store.
     """
     withheld = tuple(withheld_values)
     forgotten = tuple(forgotten_values)
+    document = store.export(scope=scope)
     records = store.list_facts(scope=scope)
-    surfaces: dict[str, object] = {"export": store.export(scope=scope)}
+    surfaces: dict[str, object] = {"export": document}
     for value in withheld + forgotten:
         if isinstance(value, str) and normalize(value):
             surfaces.setdefault("search", [])
@@ -395,7 +428,7 @@ def audit_store(
             )
     return audit_records(
         records,
-        now=now,
+        now=document["manifest"]["generated_at"] if now is None else now,
         withheld_values=withheld,
         forgotten_values=forgotten,
         surfaces=surfaces,

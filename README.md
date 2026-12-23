@@ -104,6 +104,17 @@ report = audit_store(
 report.score, report.grade, report.counts_by_severity()
 ```
 
+A live audit uses the store's export time as its cutoff, then checks
+the facts returned by the list operation. These are separate reads.
+Pass `now` to project which currently visible facts will expire.
+For an audit of a saved snapshot, pass its facts and the desired time
+to `audit_records`. Each due ancestor also makes its descendants due,
+even when they have later deadlines or none of their own.
+
+Only links to a unique parent in the supplied snapshot propagate expiry.
+Use `check_lineage=True` to report absent and ambiguous parents.
+A partial snapshot cannot establish a deadline through a missing link.
+
 Findings sort by severity and carry a score from 0 to 100. A report is
 value free: findings name record ids and a short fingerprint of the
 normalized value involved, never a subject, predicate, value, or tag,
