@@ -53,6 +53,7 @@ import secrets
 import threading
 import time
 import unicodedata
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -639,8 +640,8 @@ class MemoryStore:
         subject: str,
         predicate: str,
         value: str,
-        tags: tuple[str, ...] = (),
-        derived_from: tuple[str, ...] = (),
+        tags: Iterable[str] = (),
+        derived_from: Iterable[str] = (),
         incognito: bool = False,
         expires_at: float | None = None,
         scope: str | None = None,
@@ -651,7 +652,15 @@ class MemoryStore:
         inherited from derived_from parents. Attribution does not change
         visibility. A write that would push the scope over its fact or byte
         quota raises QuotaExceeded and stores nothing. Incognito facts are
-        never stored, so they never consume quota."""
+        never stored, so they never consume quota.
+
+        Tags and parent IDs may be one-shot iterables. Incognito writes
+        leave both untouched.
+        """
+        # Snapshot caller iterables once, before taking the store lock. Validation,
+        # quota accounting, storage and the receipt must all see the same values.
+        parent_ids = () if incognito else tuple(derived_from)
+        tag_names = () if incognito else tuple(tags)
         with self._lock:
             self._purge_expired()
             if not subject.strip() or not predicate.strip() or not value.strip():
@@ -679,7 +688,7 @@ class MemoryStore:
                 self._append_consent_receipt(
                     "remember", "blocked_by_tombstone", 0, scope=scope)
                 raise BlockedByTombstone("value matches a forgotten fact")
-            for parent in derived_from:
+            for parent in parent_ids:
                 if parent not in self._facts:
                     raise UnknownFact("derived_from references an unknown fact")
             key = (normalize(subject), normalize(predicate), normalize(value))
@@ -690,7 +699,7 @@ class MemoryStore:
             quota = self._scope_quotas.get(scope)
             if quota is not None:
                 facts_now, bytes_now = self._scope_usage(scope)
-                new_bytes = _fact_bytes(subject, predicate, value, tuple(tags))
+                new_bytes = _fact_bytes(subject, predicate, value, tag_names)
                 fact_over = (quota.max_facts is not None
                              and facts_now + 1 > quota.max_facts)
                 byte_over = (quota.max_bytes is not None
@@ -713,8 +722,8 @@ class MemoryStore:
                 subject=subject,
                 predicate=predicate,
                 value=value,
-                tags=tuple(tags),
-                derived_from=tuple(derived_from),
+                tags=tag_names,
+                derived_from=parent_ids,
                 seq=self._seq,
                 expires_at=float(expires_at) if expires_at is not None else None,
                 scope=scope,
@@ -725,7 +734,7 @@ class MemoryStore:
             self._append_consent_receipt(
                 "remember", "stored", 1, scope=scope,
                 detail={"retention_bounded": expires_at is not None,
-                        "derived": bool(derived_from)})
+                        "derived": bool(parent_ids)})
             return Receipt(stored=True, fact_id=fact.id, reason="stored")
 
     def forget(self, fact_id: str) -> int:
