@@ -1,3 +1,4 @@
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -75,6 +76,65 @@ class RecallAuditRecordTests(unittest.TestCase):
         self.assertEqual(len(leaks), 1)
         self.assertEqual(leaks[0].surface, "search")
         self.assertEqual(report.surfaces_checked, ("export", "search"))
+
+    def test_native_and_serialized_surfaces_agree_on_decoded_text(self):
+        payload = {"facts": [{"value": "CAFÉ\tNord"}, {"tags": ["東京"]}]}
+        report = audit_records(
+            [], withheld_values=["cafe nord"], forgotten_values=["東京"],
+            surfaces={"search": payload, "export": json.dumps(payload)},
+        )
+        self.assertEqual(len(report.findings), 4)
+        for code in ("withheld_value_leak", "forgotten_value_leak"):
+            hits = [f for f in report.findings if f.code == code]
+            self.assertEqual([f.surface for f in hits], ["export", "search"])
+            self.assertEqual(hits[0].value_fingerprint, hits[1].value_fingerprint)
+        rendered = json.dumps(report.to_dict(), ensure_ascii=False).casefold()
+        for text in ("café", "nord", "東京"):
+            self.assertNotIn(text, rendered)
+
+    def test_decode_once_and_keep_unrelated_fields_separate(self):
+        report = audit_records(
+            [], withheld_values=["u00e9", "東京", "river stone", "blue sky"],
+            surfaces={
+                "native": {"items": ["café", "river", "stone"]},
+                "serialized": json.dumps({"name": "café", "blue": "sky"}),
+                "literal": json.dumps(r"\u6771\u4eac"),
+            },
+        )
+        self.assertEqual(report.findings, [])
+
+    def test_serialized_string_duplicate_keys_and_plain_text(self):
+        report = audit_records(
+            [], forgotten_values=["東京"],
+            surfaces={
+                "scalar": json.dumps("東京"),
+                "duplicate": r'{"city":"\u6771\u4eac","city":"other"}',
+                "key": json.dumps({"東京": 1}),
+                "plain": '{"city": "東京"',
+            },
+        )
+        self.assertEqual([f.surface for f in report.findings],
+                         ["duplicate", "key", "plain", "scalar"])
+
+    def test_recall_audit_matches_one_field_at_a_time(self):
+        row = record("f1", subject="river", predicate="stone", tags=["blue", "sky"])
+        self.assertEqual(audit_records(
+            [row], withheld_values=["river stone", "blue sky"]
+        ).findings, [])
+
+    def test_deep_surfaces_and_repeated_references(self):
+        value = {"note": "東京"}
+        nested = [value, value]
+        for _ in range(1500):
+            nested = [nested]
+        document = '{"k":' * 600 + json.dumps("東京") + '}' * 600
+        report = audit_records(
+            [], withheld_values=["東京"], surfaces={"native": nested, "export": document}
+        )
+        self.assertEqual([f.surface for f in report.findings], ["export", "native"])
+        nested.append(nested)
+        with self.assertRaisesRegex(ValueError, "circular"):
+            audit_records([], withheld_values=["東京"], surfaces={"native": nested})
 
     def test_duplicate_normalized_fact_is_medium(self):
         report = audit_records(

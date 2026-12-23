@@ -20,6 +20,7 @@ import json
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from itertools import chain
 
 from .store import MemoryStore, normalize
 
@@ -105,6 +106,11 @@ def _record_id(record: Mapping, position: int) -> str:
     return raw if isinstance(raw, str) and raw.strip() else f"record-{position}"
 
 
+def _field_text(fields: Iterable[str]) -> str:
+    # Normalization removes NUL, so a phrase cannot match across fields.
+    return "\0".join(normalize(field) for field in fields)
+
+
 def _record_text(record: Mapping) -> str:
     parts = []
     for key in ("subject", "predicate", "value"):
@@ -114,13 +120,44 @@ def _record_text(record: Mapping) -> str:
     tags = record.get("tags")
     if isinstance(tags, (list, tuple)):
         parts.extend(tag for tag in tags if isinstance(tag, str))
-    return normalize(" ".join(parts))
+    return _field_text(parts)
+
+
+def _surface_fields(value: object) -> Iterable[str]:
+    # A decoded object can contain a list of pairs at each level. Walk
+    # iteratively so a valid document doesn't exhaust the Python stack.
+    end = object()
+    stack = [(None, iter((value,)))]
+    active = set()
+    while stack:
+        parent, items = stack[-1]
+        item = next(items, end)
+        if item is end:
+            stack.pop()
+            active.discard(parent)
+        elif isinstance(item, str):
+            yield item
+        elif isinstance(item, (Mapping, list, tuple)):
+            if id(item) in active:
+                raise ValueError("circular audit surface")
+            active.add(id(item))
+            fields = chain.from_iterable(item.items()) if isinstance(item, Mapping) else iter(item)
+            stack.append((id(item), fields))
+        else:
+            yield json.dumps(item, ensure_ascii=False, default=str)
 
 
 def _surface_text(payload: object) -> str:
-    if isinstance(payload, str):
-        return normalize(payload)
-    return normalize(json.dumps(payload, sort_keys=True, default=str))
+    # Decode a complete document once. Nested strings are already data.
+    # Keep every key/value pair, including earlier values for repeated keys.
+    if isinstance(payload, str) and payload.lstrip().startswith(("[", "{", '"')):
+        try:
+            payload = json.loads(
+                payload, object_pairs_hook=list, parse_int=str, parse_float=str
+            )
+        except (ValueError, RecursionError):
+            return normalize(payload)
+    return _field_text(_surface_fields(payload))
 
 
 def _restricted_entries(
@@ -165,7 +202,8 @@ def audit_records(
     forgotten values are matched after the same normalization the store
     uses, across subject, predicate, value, and tags, and across any
     extra surfaces supplied as name to payload pairs, such as a search
-    result list or a serialized export document.
+    result list or a serialized export document. Each field, tag and
+    JSON key is matched separately. Plain text is one field.
 
     Provenance fields must be present. Subject and predicate must also
     be non empty text, and derived_from must be a list or tuple. With
