@@ -15,6 +15,8 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from ._report_scope import scope_key
+
 HITS = frozenset({"hit", "found", "recalled"})
 MISSES = frozenset({"miss", "not_found", "empty"})
 WITHHELD = frozenset({"withheld", "blocked", "withhold"})
@@ -72,10 +74,7 @@ def recall_mix_report(
         total += 1
         state = outcome.get("outcome", outcome.get("result"))
         label = state.strip().lower() if isinstance(state, str) else ""
-        scope = outcome.get("scope")
-        scope_label = (
-            scope.strip() if isinstance(scope, str) and scope.strip() else "default"
-        )
+        scope_label = scope_key(outcome.get("scope"))
         bucket = by_scope.setdefault(
             scope_label, {"hits": 0, "misses": 0, "withheld": 0}
         )

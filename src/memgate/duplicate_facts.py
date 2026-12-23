@@ -18,6 +18,8 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from ._report_scope import scope_key
+
 
 @dataclass(frozen=True)
 class DuplicateGroup:
@@ -84,10 +86,9 @@ def duplicate_fact_report(
             continue
         digest = hashlib.sha256(_normalized(text).encode()).hexdigest()
         identifier = record.get("id", record.get("record_id"))
-        scope = record.get("scope")
         groups.setdefault(digest, []).append((
             str(identifier) if identifier is not None else "unknown",
-            scope.strip() if isinstance(scope, str) and scope.strip() else "default",
+            scope_key(record.get("scope")),
         ))
     duplicates = tuple(sorted(
         (

@@ -258,6 +258,23 @@ descendant only once, even when several paths reach it.
 Limits: the report reads the snapshot it is given. Parents withheld
 from that snapshot read as dangling.
 
+## Scope names in reports
+
+Reports group by the exact scope used by the store. A hold on `"work"`
+does not apply to `" work "`. Reports keep those names separate.
+Supply raw quota keys, including Python `None` for the unscoped quota.
+
+The aggregate reports keep their existing labels for an absent or null
+scope. Balance and expiry use `unattributed`. Growth, duplicate facts,
+record age, export summaries, tombstones and recall mix use `default`.
+A literal name matching that report's fallback gets a `name:` prefix.
+A name already starting with `name:` gets one more prefix. For example,
+the export summary groups `None`, `"default"` and `"name:default"` under
+`default`, `name:default` and `name:name:default`. Remove exactly one
+prefix to recover an escaped name. Blank and nonstring labels raise
+`ValueError`. Store records, manifests and individual expiry entries
+keep their original scope.
+
 ## Scope balance
 
 Scope quotas only speak when a write is refused. The scope balance

@@ -20,6 +20,8 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from ._report_scope import scope_key
+
 
 @dataclass(frozen=True)
 class ScopeBalance:
@@ -90,13 +92,13 @@ class ScopeBalanceReport:
 def scope_balance_report(
     records: Iterable[Mapping[str, Any]],
     *,
-    quotas: Mapping[str, Mapping[str, Any]] | None = None,
+    quotas: Mapping[str | None, Mapping[str, Any]] | None = None,
     near_ceiling_share: float = 0.9,
 ) -> ScopeBalanceReport:
     """Fold records into per scope counts, bytes, and headroom."""
     if not 0.0 < near_ceiling_share <= 1.0:
         raise ValueError("near_ceiling_share must be within (0, 1]")
-    quota_map = dict(quotas or {})
+    quota_map = {scope_key(s, missing="unattributed"): q for s, q in (quotas or {}).items()}
     facts: dict[str, int] = {}
     value_bytes: dict[str, int] = {}
     record_bytes: dict[str, int] = {}
@@ -105,12 +107,7 @@ def scope_balance_report(
         if not isinstance(record, Mapping):
             raise ValueError("balance records must be mappings")
         total += 1
-        raw_scope = record.get("scope")
-        scope = (
-            raw_scope.strip()
-            if isinstance(raw_scope, str) and raw_scope.strip()
-            else "unattributed"
-        )
+        scope = scope_key(record.get("scope"), missing="unattributed")
         facts[scope] = facts.get(scope, 0) + 1
         value = record.get("value")
         value_bytes[scope] = value_bytes.get(scope, 0) + (
