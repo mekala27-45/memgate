@@ -12,15 +12,12 @@ report makes visible.
 from __future__ import annotations
 
 import math
-import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from typing import Any
 
 from ._report_scope import scope_key
-
-SECONDS_PER_DAY = 86_400.0
+from ._report_time import elapsed_days, epoch, report_window
 
 
 @dataclass(frozen=True)
@@ -75,23 +72,6 @@ class ScopeGrowthReport:
         )
 
 
-def _epoch(value: Any) -> float | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int | float):
-        number = float(value)
-        return number if math.isfinite(number) else None
-    if isinstance(value, str) and value.strip():
-        try:
-            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-        except ValueError:
-            return None
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=UTC)
-        return parsed.timestamp()
-    return None
-
-
 def scope_growth_report(
     records: Iterable[Mapping[str, Any]],
     *,
@@ -100,12 +80,7 @@ def scope_growth_report(
     quotas: Mapping[str | None, int] | None = None,
 ) -> ScopeGrowthReport:
     """Fold record write times by scope into growth measures."""
-    if not math.isfinite(window_days) or window_days <= 0:
-        raise ValueError("window_days must be positive and finite")
-    moment = time.time() if now is None else float(now)
-    if not math.isfinite(moment):
-        raise ValueError("now must be finite")
-    cutoff = moment - window_days * SECONDS_PER_DAY
+    moment, window_days = report_window(now, window_days)
     totals: dict[str, int] = {}
     recent: dict[str, int] = {}
     total = 0
@@ -116,24 +91,31 @@ def scope_growth_report(
         total += 1
         label = scope_key(record.get("scope"))
         totals[label] = totals.get(label, 0) + 1
-        stamp = _epoch(record.get("created_at", record.get("stored_at")))
+        stamp = epoch(record.get("created_at", record.get("stored_at")))
         if stamp is None:
             undated += 1
             continue
-        if cutoff <= stamp <= moment:
+        if stamp <= moment and elapsed_days(moment, stamp) <= window_days:
             recent[label] = recent.get(label, 0) + 1
     quota_map = {scope_key(s): q for s, q in (quotas or {}).items()}
     scopes = []
     for label, count in totals.items():
         writes = recent.get(label, 0)
         growth = writes / window_days
+        if not math.isfinite(growth):
+            raise ValueError("window_days is too small for a finite daily growth rate")
         quota = quota_map.get(label)
         days = None
         if quota is not None:
             if count >= quota:
                 days = 0.0
             elif growth > 0:
-                days = (quota - count) / growth
+                try:
+                    days = (quota - count) / growth
+                except OverflowError:
+                    raise ValueError("days to quota exceeds the reporting range") from None
+                if not math.isfinite(days):
+                    raise ValueError("days to quota exceeds the reporting range")
         scopes.append(ScopeGrowth(label, count, writes, growth, days))
     scopes.sort(key=lambda item: (-item.daily_growth, item.scope))
     return ScopeGrowthReport(total, undated, tuple(scopes), float(window_days))

@@ -12,16 +12,12 @@ individual dates or scope attribution. Compaction stays a policy decision.
 
 from __future__ import annotations
 
-import math
-import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from typing import Any
 
 from ._report_scope import scope_key
-
-SECONDS_PER_DAY = 86_400.0
+from ._report_time import elapsed_days, epoch, report_window
 
 
 @dataclass(frozen=True)
@@ -61,23 +57,6 @@ class TombstoneReport:
         )
 
 
-def _epoch(value: Any) -> float | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int | float):
-        number = float(value)
-        return number if math.isfinite(number) else None
-    if isinstance(value, str) and value.strip():
-        try:
-            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-        except ValueError:
-            return None
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=UTC)
-        return parsed.timestamp()
-    return None
-
-
 def _snapshot_total(document: Mapping[str, Any]) -> int:
     manifest = document.get("manifest", document)
     if not isinstance(manifest, Mapping):
@@ -99,9 +78,7 @@ def tombstone_report(
     window_days: float = 180.0,
 ) -> TombstoneReport:
     """Summarize individual tombstone rows or a single native store snapshot."""
-    if window_days <= 0:
-        raise ValueError("window_days must be positive")
-    moment = time.time() if now is None else float(now)
+    moment, window_days = report_window(now, window_days)
     by_scope: dict[str, int] = {}
     total = 0
     undated = 0
@@ -127,11 +104,11 @@ def tombstone_report(
         total += 1
         label = scope_key(record.get("scope"))
         by_scope[label] = by_scope.get(label, 0) + 1
-        stamp = _epoch(record.get("deleted_at", record.get("created_at")))
+        stamp = epoch(record.get("deleted_at", record.get("created_at")))
         if stamp is None:
             undated += 1
             continue
-        age_days = max((moment - stamp) / SECONDS_PER_DAY, 0.0)
+        age_days = elapsed_days(moment, stamp)
         oldest = age_days if oldest is None else max(oldest, age_days)
         if age_days > window_days:
             past += 1

@@ -390,6 +390,16 @@ Memory that never expires becomes a museum. Record age reports
 median age, share past a retention window, and age by scope.
 Undated records count apart, never as new.
 
+Record age, scope growth and tombstone reports accept finite Unix seconds
+and ISO dates or timestamps. A date alone means midnight UTC. Timestamps
+without an offset use UTC. An invalid offset such as `+00:60` or an epoch
+outside the floating-point range makes a row undated. The row still
+counts toward totals and quota usage.
+
+Supply a finite `now` in Unix seconds and a positive finite `window_days`.
+Invalid settings raise `ValueError` before any records are read. Omit
+`now` to use the current time.
+
 Limits: age alone never deletes. Expiry forecasting owns the
 deletion decision.
 
@@ -407,6 +417,10 @@ writes. Below the limit, the projection divides free slots by the
 recent daily rate. A burst import can skew this estimate. No limit or
 no rate below the limit yields `None`. Without recent writes in any
 scope, `fastest_scope` is also `None`.
+
+If the daily rate or projected days to quota exceed the finite numeric
+range, the report raises `ValueError` so that exports never contain an
+infinite rate or forecast.
 
 Native exported facts lack write timestamps. They count toward the
 snapshot total but cannot establish a rate. Withheld facts can be
