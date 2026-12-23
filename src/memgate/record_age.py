@@ -11,17 +11,13 @@ decision. This report owns the evidence for it.
 
 from __future__ import annotations
 
-import math
 import statistics
-import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from typing import Any
 
 from ._report_scope import scope_key
-
-SECONDS_PER_DAY = 86_400.0
+from ._report_time import elapsed_days, epoch, report_window
 
 
 @dataclass(frozen=True)
@@ -61,23 +57,6 @@ class RecordAgeReport:
         )
 
 
-def _epoch(value: Any) -> float | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int | float):
-        number = float(value)
-        return number if math.isfinite(number) else None
-    if isinstance(value, str) and value.strip():
-        try:
-            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-        except ValueError:
-            return None
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=UTC)
-        return parsed.timestamp()
-    return None
-
-
 def record_age_report(
     records: Iterable[Mapping[str, Any]],
     *,
@@ -85,9 +64,7 @@ def record_age_report(
     window_days: float = 365.0,
 ) -> RecordAgeReport:
     """Fold record timestamps into age and retention measures."""
-    if window_days <= 0:
-        raise ValueError("window_days must be positive")
-    moment = time.time() if now is None else float(now)
+    moment, window_days = report_window(now, window_days)
     ages: list[float] = []
     scope_ages: dict[str, list[float]] = {}
     scope_counts: dict[str, int] = {}
@@ -100,11 +77,11 @@ def record_age_report(
         total += 1
         label = scope_key(record.get("scope"))
         scope_counts[label] = scope_counts.get(label, 0) + 1
-        stamp = _epoch(record.get("created_at", record.get("stored_at")))
+        stamp = epoch(record.get("created_at", record.get("stored_at")))
         if stamp is None:
             undated += 1
             continue
-        age_days = max((moment - stamp) / SECONDS_PER_DAY, 0.0)
+        age_days = elapsed_days(moment, stamp)
         ages.append(age_days)
         scope_ages.setdefault(label, []).append(age_days)
         if age_days > window_days:
