@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from ._report_scope import scope_key
+
 SECONDS_PER_DAY = 86_400.0
 
 
@@ -96,8 +98,7 @@ def record_age_report(
         if not isinstance(record, Mapping):
             raise ValueError("records must be mappings")
         total += 1
-        scope = record.get("scope")
-        label = scope.strip() if isinstance(scope, str) and scope.strip() else "default"
+        label = scope_key(record.get("scope"))
         scope_counts[label] = scope_counts.get(label, 0) + 1
         stamp = _epoch(record.get("created_at", record.get("stored_at")))
         if stamp is None:

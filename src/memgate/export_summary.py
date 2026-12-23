@@ -6,6 +6,8 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from ._report_scope import scope_key
+
 
 @dataclass(frozen=True)
 class ExportSummary:
@@ -63,9 +65,7 @@ def _export_fields(row: Mapping[str, Any]) -> tuple[str, int, bool]:
         timestamp = manifest.get("exported_at", manifest.get("at"))
     if isinstance(count, bool) or not isinstance(count, int) or count < 0:
         raise ValueError("manifest records must be a nonnegative integer")
-    scope = manifest.get("scope")
-    label = scope.strip() if isinstance(scope, str) and scope.strip() else "default"
-    return label, count, timestamp is None
+    return scope_key(manifest.get("scope")), count, timestamp is None
 
 
 def export_summary(

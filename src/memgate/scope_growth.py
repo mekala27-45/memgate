@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from ._report_scope import scope_key
+
 SECONDS_PER_DAY = 86_400.0
 
 
@@ -94,7 +96,7 @@ def scope_growth_report(
     *,
     now: float | None = None,
     window_days: float = 7.0,
-    quotas: Mapping[str, int] | None = None,
+    quotas: Mapping[str | None, int] | None = None,
 ) -> ScopeGrowthReport:
     """Fold record write times by scope into growth measures."""
     if window_days <= 0:
@@ -109,8 +111,7 @@ def scope_growth_report(
         if not isinstance(record, Mapping):
             raise ValueError("records must be mappings")
         total += 1
-        scope = record.get("scope")
-        label = scope.strip() if isinstance(scope, str) and scope.strip() else "default"
+        label = scope_key(record.get("scope"))
         totals[label] = totals.get(label, 0) + 1
         stamp = _epoch(record.get("created_at", record.get("stored_at")))
         if stamp is None:
@@ -118,7 +119,7 @@ def scope_growth_report(
             continue
         if stamp >= cutoff:
             recent[label] = recent.get(label, 0) + 1
-    quota_map = dict(quotas or {})
+    quota_map = {scope_key(s): q for s, q in (quotas or {}).items()}
     scopes = []
     for label, count in totals.items():
         writes = recent.get(label, 0)

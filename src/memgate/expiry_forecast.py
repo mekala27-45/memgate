@@ -21,6 +21,8 @@ import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
+from ._report_scope import scope_key
+
 SECONDS_PER_DAY = 86_400.0
 DEFAULT_HORIZONS_DAYS = (1.0, 7.0, 30.0)
 
@@ -85,18 +87,11 @@ class ExpiryForecast:
         if self.soonest:
             lines += ["", "Soonest expiries (ids only):", ""]
             for entry in self.soonest:
-                scope = entry.scope if entry.scope is not None else "unattributed"
+                scope = scope_key(entry.scope, missing="unattributed")
                 lines.append(
                     f"- {entry.record_id} ({scope}) in {entry.days_remaining:.2f} days"
                 )
         return "\n".join(lines) + "\n"
-
-
-def _scope_label(record: Mapping) -> str:
-    scope = record.get("scope")
-    if isinstance(scope, str) and scope.strip():
-        return scope.strip()
-    return "unattributed"
 
 
 def _effective_expiries(snapshot: list[Mapping]) -> tuple[dict[int, float], set[int]]:
@@ -183,7 +178,7 @@ def forecast_expiry(
     upcoming: list[ExpiringRecord] = []
 
     for index, record in enumerate(snapshot):
-        scope = _scope_label(record)
+        scope = scope_key(record.get("scope"), missing="unattributed")
         bucket = by_scope.setdefault(
             scope, {"total": 0, "expired": 0, "no_expiry": 0, "malformed": 0, "upcoming": 0}
         )
@@ -209,7 +204,7 @@ def forecast_expiry(
         record_id = record.get("id")
         label = record_id if isinstance(record_id, str) and record_id.strip() else f"record-{index}"
         upcoming.append(
-            ExpiringRecord(label, None if scope == "unattributed" else scope, expiry, days)
+            ExpiringRecord(label, record.get("scope"), expiry, days)
         )
 
     upcoming.sort(key=lambda entry: (entry.expires_at, entry.record_id))
