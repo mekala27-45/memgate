@@ -111,11 +111,15 @@ different contexts, and records missing provenance fields. Matching
 uses the same normalization as the store, so recased and punctuated
 variants count.
 
-Supply search results or a complete JSON export in `surfaces`. The audit
+Supply search results or a complete JSON export in `surfaces`. Each
+serialized surface accepts text or UTF-8 bytes, including the output of
+`Path.read_bytes()`. A leading byte order mark is optional. The audit
 decodes a serialized document once, including escaped Unicode and tabs.
 It checks each field, tag and JSON key separately, including repeated
 keys. A phrase split between two fields does not count as a match.
-Plain text and malformed JSON are scanned as written.
+Plain text and malformed JSON are scanned as written. Invalid UTF-8 or
+JSON nesting beyond the decoder's limit raises `ValueError` without
+including the input in the error message.
 
 ```python
 from memgate import audit_store
