@@ -150,6 +150,15 @@ def _surface_fields(value: object) -> Iterable[str]:
 
 
 def _surface_text(payload: object) -> str:
+    # File reads must produce the same findings as the corresponding text.
+    if isinstance(payload, (bytes, bytearray)):
+        try:
+            payload = payload.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("audit surface must be valid UTF-8") from None
+    if isinstance(payload, str):
+        payload = payload.removeprefix("\ufeff")
+
     # Decode a complete document once. Nested strings are already data.
     # Keep every key/value pair, including earlier values for repeated keys.
     if isinstance(payload, str) and payload.lstrip().startswith(("[", "{", '"')):
@@ -157,7 +166,10 @@ def _surface_text(payload: object) -> str:
             payload = json.loads(
                 payload, object_pairs_hook=list, parse_int=str, parse_float=str
             )
-        except (ValueError, RecursionError):
+        except RecursionError:
+            # Scanning the raw escape sequences can miss a restricted value.
+            raise ValueError("audit surface JSON is too deeply nested") from None
+        except ValueError:
             return normalize(payload)
     return _field_text(_surface_fields(payload))
 
@@ -234,7 +246,8 @@ def audit_records(
     uses, across subject, predicate, value, and tags, and across any
     extra surfaces supplied as name to payload pairs, such as a search
     result list or a serialized export document. Each field, tag and
-    JSON key is matched separately. Plain text is one field.
+    JSON key is matched separately. Plain text is one field. A serialized
+    surface can be text or UTF-8 bytes, with an optional leading BOM.
 
     Provenance fields must be present. Subject and predicate must also
     be non empty text, and derived_from must be a list or tuple. With

@@ -2,6 +2,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -102,6 +103,49 @@ class RecallAuditRecordTests(unittest.TestCase):
             },
         )
         self.assertEqual(report.findings, [])
+
+    def test_export_bytes_and_bom_text_match_the_same_fields_and_duplicate_keys(self):
+        document = r'{"city":"\u6771\u4eac","city":"other","caf\u00e9\tnord":1}'
+        expected = audit_records(
+            [], withheld_values=["cafe nord"], forgotten_values=["東京"],
+            surfaces={"export": document},
+        )
+        self.assertEqual(expected.counts_by_severity()["critical"], 2)
+        for payload in (
+            document.encode(), bytearray(document, "utf-8"),
+            "\ufeff" + document, document.encode("utf-8-sig"),
+            bytearray(document, "utf-8-sig"),
+        ):
+            with self.subTest(kind=type(payload).__name__):
+                actual = audit_records(
+                    [], withheld_values=["cafe nord"], forgotten_values=["東京"],
+                    surfaces={"export": payload},
+                )
+                self.assertEqual(actual.to_dict(), expected.to_dict())
+
+    def test_byte_surfaces_preserve_field_boundaries_and_decode_only_once(self):
+        report = audit_records(
+            [], withheld_values=["river stone", "東京", "blue sky"],
+            surfaces={
+                "array": json.dumps(["river", "stone"]).encode(),
+                "literal": json.dumps(r"\u6771\u4eac").encode("utf-8-sig"),
+                "object": b'{"blue":"sky"}',
+            },
+        )
+        self.assertEqual(report.findings, [])
+        for payload in ("東京".encode(), '{"city":"東京"'.encode(), json.dumps("東京").encode()):
+            with self.subTest(payload=payload):
+                report = audit_records([], forgotten_values=["東京"], surfaces={"file": payload})
+                self.assertEqual([f.code for f in report.findings], ["forgotten_value_leak"])
+                self.assertNotIn("東京", str(report.to_dict()))
+
+    def test_unreadable_exports_cannot_produce_clean_reports(self):
+        for payload in (b"private\xff", bytearray(b'{"city":"\xe6\x9d')):
+            with self.assertRaisesRegex(ValueError, "^audit surface must be valid UTF-8$"):
+                audit_records([], forgotten_values=["東京"], surfaces={"file": payload})
+        with patch("memgate.recall_audit.json.loads", side_effect=RecursionError):
+            with self.assertRaisesRegex(ValueError, "^audit surface JSON is too deeply nested$"):
+                audit_records([], forgotten_values=["東京"], surfaces={"file": json.dumps(["東京"])})
 
     def test_serialized_string_duplicate_keys_and_plain_text(self):
         report = audit_records(
