@@ -12,6 +12,11 @@ I built memgate because asking an agent to forget something in chat is not a con
 
 Every fact records `derived_from` lineage. That lineage is what makes forget and withhold reach summaries and inferences instead of only the named fact.
 
+Each call to `get`, `search`, `list_facts`, `count`, `export` or
+`export_manifest` checks retention and holds at one instant under the
+store lock. If a hold ends when the source expires, the source and its
+dependents stay hidden until removal. The next call uses a fresh time.
+
 The store keeps an in-memory index from each parent to its children.
 A hold, forget or expiry follows those links, visiting each reachable
 fact once even when several branches meet. Removing a shared child also
