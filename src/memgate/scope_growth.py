@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ._report_scope import scope_key
-from ._report_time import elapsed_days, epoch, report_window
+from ._report_time import epoch, report_window, shift_days
 
 
 @dataclass(frozen=True)
@@ -81,6 +81,7 @@ def scope_growth_report(
 ) -> ScopeGrowthReport:
     """Fold record write times by scope into growth measures."""
     moment, window_days = report_window(now, window_days)
+    start = shift_days(moment, -window_days)
     totals: dict[str, int] = {}
     recent: dict[str, int] = {}
     total = 0
@@ -95,7 +96,7 @@ def scope_growth_report(
         if stamp is None:
             undated += 1
             continue
-        if stamp <= moment and elapsed_days(moment, stamp) <= window_days:
+        if start <= stamp <= moment:
             recent[label] = recent.get(label, 0) + 1
     quota_map = {scope_key(s): q for s, q in (quotas or {}).items()}
     scopes = []

@@ -14,6 +14,25 @@ REPORTS = (record_age_report, scope_growth_report, tombstone_report)
 
 
 class ReportTimeTests(unittest.TestCase):
+    def test_fractional_window_distinguishes_neighboring_unix_timestamps(self):
+        now = 1_800_000_000.0
+        days = 1.000001
+        start = now - days * DAY
+        for stamp, past in (
+            (math.nextafter(start, -math.inf), 1),
+            (start, 0),
+            (math.nextafter(start, math.inf), 0),
+        ):
+            with self.subTest(stamp=stamp):
+                rows = [{"created_at": stamp}]
+                age = record_age_report(rows, now=now, window_days=days)
+                deleted = tombstone_report(rows, now=now, window_days=days)
+                growth = scope_growth_report(rows, now=now, window_days=days)
+                self.assertEqual(age.past_window, past)
+                self.assertEqual(age.by_scope["default"]["past_window"], past)
+                self.assertEqual(deleted.past_window, past)
+                self.assertEqual(growth.scopes[0].recent_writes, 1 - past)
+
     def test_equivalent_timestamps_at_inclusive_cutoff(self):
         stamps = [
             0, 0.0, "1970-01-01", "19700101T000000", "1970-01-01T00:00:00Z",

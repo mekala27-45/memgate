@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ._report_scope import scope_key
-from ._report_time import elapsed_days, epoch, report_window
+from ._report_time import elapsed_days, epoch, report_window, shift_days
 
 
 @dataclass(frozen=True)
@@ -79,6 +79,7 @@ def tombstone_report(
 ) -> TombstoneReport:
     """Summarize individual tombstone rows or a single native store snapshot."""
     moment, window_days = report_window(now, window_days)
+    start = shift_days(moment, -window_days)
     by_scope: dict[str, int] = {}
     total = 0
     undated = 0
@@ -110,7 +111,7 @@ def tombstone_report(
             continue
         age_days = elapsed_days(moment, stamp)
         oldest = age_days if oldest is None else max(oldest, age_days)
-        if age_days > window_days:
+        if stamp < start:
             past += 1
     if snapshot_total is not None:
         # generated_at and scope describe the export, not individual deletions.

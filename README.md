@@ -408,6 +408,9 @@ outside the floating-point range makes a row undated. The row still
 counts toward totals and quota usage.
 
 Supply a finite `now` in Unix seconds and a positive finite `window_days`.
+A record at `now - 86400 * window_days` is inside the window. Forecasts
+also include a deadline exactly at `now + 86400 * horizon_days`. The
+reports compare timestamps directly, even for fractional days.
 Invalid settings raise `ValueError` before any records are read. Omit
 `now` to use the current time.
 

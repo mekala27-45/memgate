@@ -51,6 +51,16 @@ def epoch(value: object) -> float | None:
         return None
 
 
+def shift_days(moment: float, days: float) -> float:
+    """Build a cutoff in Unix seconds so a timestamp at the endpoint compares equal."""
+    seconds = days * SECONDS_PER_DAY
+    if math.isfinite(seconds):
+        return moment + seconds
+    # Scaling both terms by a power of two allows a large offset to cancel
+    # a timestamp of the opposite sign before the final result overflows.
+    return 2 * (moment / 2 + days * (SECONDS_PER_DAY / 2))
+
+
 def elapsed_days(moment: float, stamp: float) -> float:
     """Keep ages finite even if the difference in seconds overflows."""
     if stamp >= moment:

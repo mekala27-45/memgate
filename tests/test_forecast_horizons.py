@@ -14,6 +14,19 @@ DAY = 86_400
 
 
 class ForecastHorizonTests(unittest.TestCase):
+    def test_fractional_cutoff_at_unix_time_includes_deadline_and_dependents(self):
+        now = 1_800_000_000.0
+        days = 1.000001
+        end = now + days * DAY
+        rows = [
+            {"expires_at": math.nextafter(end, -math.inf)},
+            {"id": "source", "expires_at": end},
+            {"derived_from": ["source"]},
+            {"expires_at": math.nextafter(end, math.inf)},
+        ]
+        report = forecast_expiry(rows, now=now, horizons_days=[1, days, 2])
+        self.assertEqual(report.within_horizon, {1: 0, days: 3, 2: 4})
+
     def test_fractional_horizons_keep_distinct_counts_in_every_format(self):
         rows = [{"expires_at": DAY}, {"expires_at": DAY + 0.05}]
         report = forecast_expiry(rows, now=0, horizons_days=[1.000001, 1, 1])

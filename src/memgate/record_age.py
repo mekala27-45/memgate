@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ._report_scope import scope_key
-from ._report_time import elapsed_days, epoch, report_window
+from ._report_time import elapsed_days, epoch, report_window, shift_days
 
 
 @dataclass(frozen=True)
@@ -65,9 +65,11 @@ def record_age_report(
 ) -> RecordAgeReport:
     """Fold record timestamps into age and retention measures."""
     moment, window_days = report_window(now, window_days)
+    start = shift_days(moment, -window_days)
     ages: list[float] = []
     scope_ages: dict[str, list[float]] = {}
     scope_counts: dict[str, int] = {}
+    scope_past: dict[str, int] = {}
     total = 0
     undated = 0
     past = 0
@@ -84,17 +86,16 @@ def record_age_report(
         age_days = elapsed_days(moment, stamp)
         ages.append(age_days)
         scope_ages.setdefault(label, []).append(age_days)
-        if age_days > window_days:
+        if stamp < start:
             past += 1
+            scope_past[label] = scope_past.get(label, 0) + 1
     by_scope = {
         label: {
             "records": scope_counts[label],
             "median_age_days": (
                 statistics.median(scope_ages[label]) if scope_ages.get(label) else None
             ),
-            "past_window": sum(
-                1 for age in scope_ages.get(label, []) if age > window_days
-            ),
+            "past_window": scope_past.get(label, 0),
         }
         for label in sorted(scope_counts)
     }
