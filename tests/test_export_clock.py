@@ -1,4 +1,4 @@
-"""Boundary behavior when a deadline arrives while building an export."""
+"""Boundary behavior when a deadline arrives during a read or export."""
 
 import unittest
 from unittest.mock import Mock
@@ -12,13 +12,38 @@ class ExportClockTests(unittest.TestCase):
         self.store = MemoryStore(clock=self.clock)
 
     def cross_deadline(self, start=100):
-        # The export starts just before the deadline and the next read hits it.
+        # The operation starts just before the deadline and the next tick hits it.
         def tick():
             self.clock.side_effect = None
             self.clock.return_value = start + 1
             return start
 
         self.clock.side_effect = tick
+
+    def test_hold_ending_at_retention_never_reveals_a_fact_or_its_child(self):
+        parent = self.store.remember("trip", "time", "noon", expires_at=101)
+        child = self.store.remember("trip", "arrival", "lunch", derived_from=(parent.fact_id,))
+        self.store.withhold(parent.fact_id, scope="work", until=101)
+        # At 100 both facts are hidden. At 101 both have expired.
+        for read, args, expected in (
+            (self.store.get, (parent.fact_id,), None),
+            (self.store.get, (child.fact_id,), None),
+            (self.store.search, ("trip",), []),
+            (self.store.list_facts, (), []),
+            (self.store.count, (), 0),
+        ):
+            with self.subTest(read=read.__name__, args=args):
+                self.cross_deadline()
+                self.assertEqual(read(*args, scope="work"), expected)
+        self.assertEqual(self.store.expire_due(), 2)
+
+    def test_expiry_receipt_does_not_release_an_unrelated_hold_mid_read(self):
+        self.store.remember("trip", "time", "noon", expires_at=100)
+        city = self.store.remember("trip", "city", "Lisbon")
+        self.store.withhold(city.fact_id, until=101)
+        self.cross_deadline()
+        self.assertEqual(self.store.list_facts(), [])
+        self.assertEqual([fact["id"] for fact in self.store.list_facts()], [city.fact_id])
 
     def test_forecast_uses_the_same_instant_as_the_exported_facts(self):
         parent = self.store.remember("trip", "time", "noon", expires_at=101)

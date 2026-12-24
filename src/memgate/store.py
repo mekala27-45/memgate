@@ -515,18 +515,22 @@ class MemoryStore:
                     frontier.append(child)
         return result
 
-    def _hidden_ids(self, scope: str | None, *, now: float | None = None) -> set[str]:
-        if now is None:
-            now = self._clock()
+    def _read_snapshot(self, scope: str | None) -> tuple[float, set[str]]:
+        """Purge and check holds at one instant while the caller holds the lock.
+
+        A hold can end exactly when its fact expires. Checking the hold
+        even one tick later could reveal a fact that was never visible.
+        """
+        now = self._clock()
+        self._purge_expired(now=now)
         roots = {
             fact_id
             for fact_id, hold in self._holds.items()
             if fact_id in self._facts and hold.active(scope, now)
         }
-        return self._dependents(roots) if roots else set()
+        return now, self._dependents(roots) if roots else set()
 
-    def _visible(self, scope: str | None) -> list[Fact]:
-        hidden = self._hidden_ids(scope)
+    def _visible(self, hidden: set[str]) -> list[Fact]:
         return [f for f in sorted(self._facts.values(), key=lambda f: f.seq)
                 if f.id not in hidden]
 
@@ -837,8 +841,8 @@ class MemoryStore:
     def get(self, fact_id: str, scope: str | None = None) -> dict | None:
         """Hidden and missing facts look the same: both return None."""
         with self._lock:
-            self._purge_expired()
-            if fact_id in self._hidden_ids(scope):
+            _, hidden = self._read_snapshot(scope)
+            if fact_id in hidden:
                 return None
             fact = self._facts.get(fact_id)
             return fact.public() if fact else None
@@ -846,13 +850,12 @@ class MemoryStore:
     def search(self, query: str, scope: str | None = None,
                limit: int = 20) -> list[dict]:
         with self._lock:
-            self._purge_expired()
+            _, hidden = self._read_snapshot(scope)
             if limit < 0:
                 raise MemgateError("limit must be zero or more")
             query_tokens = tokens(query)
             if not query_tokens:
                 return []
-            hidden = self._hidden_ids(scope)
             scored = []
             for fact in self._facts.values():
                 if fact.id in hidden:
@@ -866,13 +869,13 @@ class MemoryStore:
 
     def list_facts(self, scope: str | None = None) -> list[dict]:
         with self._lock:
-            self._purge_expired()
-            return [fact.public() for fact in self._visible(scope)]
+            _, hidden = self._read_snapshot(scope)
+            return [fact.public() for fact in self._visible(hidden)]
 
     def count(self, scope: str | None = None) -> int:
         with self._lock:
-            self._purge_expired()
-            return len(self._visible(scope))
+            _, hidden = self._read_snapshot(scope)
+            return len(self._facts) - len(hidden)
 
     # -- export manifest -----------------------------------------------------
 
@@ -921,9 +924,7 @@ class MemoryStore:
 
     def _export_snapshot(self, scope: str | None, include_removal_buckets: bool) -> tuple[set[str], dict]:
         """Caller holds the lock. All inclusion decisions refer to generated_at."""
-        now = self._clock()
-        self._purge_expired(now=now)
-        hidden = self._hidden_ids(scope, now=now)
+        now, hidden = self._read_snapshot(scope)
         return hidden, self._manifest(scope, hidden, now, include_removal_buckets)
 
     def _manifest(self, scope: str | None, hidden: set[str], now: float,
@@ -1061,9 +1062,7 @@ class MemoryStore:
         buckets only affect the manifest. Fact deadlines stay as written."""
         with self._lock:
             hidden, manifest = self._export_snapshot(scope, include_removal_buckets)
-            visible = [f for f in sorted(self._facts.values(),
-                                         key=lambda f: f.seq)
-                       if f.id not in hidden]
+            visible = self._visible(hidden)
             self._append_consent_receipt(
                 "export", "exported", len(visible), scope=scope,
                 detail={"visible": len(visible),
