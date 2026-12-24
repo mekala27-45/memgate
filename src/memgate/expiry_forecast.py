@@ -26,7 +26,7 @@ from itertools import accumulate
 
 from ._report_scope import scope_key
 from ._report_time import SECONDS_PER_DAY as SECONDS_PER_DAY
-from ._report_time import elapsed_days
+from ._report_time import elapsed_days, shift_days
 from ._retention import removal_deadlines
 
 DEFAULT_HORIZONS_DAYS = (1.0, 7.0, 30.0)
@@ -202,6 +202,7 @@ def forecast_expiry(
     snapshot = list(records)
     deadlines, invalid = _effective_expiries(snapshot)
     expired = no_expiry = malformed = 0
+    cutoffs = [shift_days(moment, days) for days in horizons]
     starts = [0] * len(horizons)
     by_scope: dict[str, dict[str, int]] = {}
 
@@ -227,7 +228,7 @@ def forecast_expiry(
         bucket["upcoming"] += 1
         # Count each deadline at its first inclusive horizon. The prefix
         # sum below carries it into every later horizon.
-        first = bisect_left(horizons, elapsed_days(expiry, moment))
+        first = bisect_left(cutoffs, expiry)
         if first < len(horizons):
             starts[first] += 1
 
